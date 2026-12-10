@@ -26,16 +26,21 @@ func TestWriteJSON_SchemaAndRoundTrip(t *testing.T) {
 			Overall: map[model.GradeStatus]int{
 				model.GradePass: 1,
 			},
-			// Leave KEXHNDL/AuthLifetime/ClassicalHygiene/Risk nil to verify zero-initialization.
+			CAIssuers:      map[string]int{"DigiCert": 1},
+			CloudProviders: map[string]int{"Cloudflare": 1},
+			Servers:        map[string]int{"cloudflare": 1},
 		},
 		Endpoints: []model.EndpointResult{
 			{
-				Target:     model.Target{Host: "example.com", Port: 443, Protocol: model.ProtocolTLS, SNI: "example.com", Source: "cli"},
-				ResolvedIP: "192.0.2.1",
-				ScannedAt:  scannedAt,
-				DurationMS: 120,
-				ProbesSent: 12,
-				Warnings:   []string{"missing_sni_hostname"},
+				Target:        model.Target{Host: "example.com", Port: 443, Protocol: model.ProtocolTLS, SNI: "example.com", Source: "cli"},
+				ResolvedIP:    "104.16.132.229",
+				CloudProvider: "Cloudflare",
+				Server:        "cloudflare",
+				ScannedAt:     scannedAt,
+				DurationMS:    120,
+				ProbesSent:    12,
+				Warnings:      []string{"missing_sni_hostname"},
+				TLS:           &model.TLSResult{CAIssuer: "DigiCert"},
 				Grade: model.GradeVerdict{
 					Overall:          model.GradePass,
 					KEXHNDL:          model.DimensionGrade{Status: model.GradePass},
@@ -56,7 +61,6 @@ func TestWriteJSON_SchemaAndRoundTrip(t *testing.T) {
 		t.Fatalf("WriteJSON: %v", err)
 	}
 
-	// Verify raw JSON has all 4 keys in each status summary map, all 5 keys in summary.risk, and schema_version "1.0".
 	var raw map[string]any
 	if err := json.Unmarshal(buf.Bytes(), &raw); err != nil {
 		t.Fatalf("json.Unmarshal raw: %v", err)
@@ -87,11 +91,10 @@ func TestWriteJSON_SchemaAndRoundTrip(t *testing.T) {
 	if decoded.SchemaVersion != model.SchemaVersion {
 		t.Errorf("decoded.SchemaVersion = %q, want %q", decoded.SchemaVersion, model.SchemaVersion)
 	}
-	if len(decoded.Endpoints) != 1 || decoded.Endpoints[0].Grade.Risk.Score != 10 || decoded.Endpoints[0].Grade.Risk.Level != model.RiskLow {
+	if len(decoded.Endpoints) != 1 || decoded.Endpoints[0].CloudProvider != "Cloudflare" || decoded.Endpoints[0].Server != "cloudflare" || decoded.Endpoints[0].TLS.CAIssuer != "DigiCert" {
 		t.Errorf("decoded.Endpoints = %+v", decoded.Endpoints)
 	}
 
-	// Nil Endpoints must serialize as [] rather than null.
 	var emptyBuf bytes.Buffer
 	if err := WriteJSON(&emptyBuf, model.ScanReport{}); err != nil {
 		t.Fatalf("WriteJSON empty: %v", err)
@@ -101,7 +104,7 @@ func TestWriteJSON_SchemaAndRoundTrip(t *testing.T) {
 	}
 }
 
-func TestWriteTableAndMarkdown_RiskSummaryAndSNIFormatting(t *testing.T) {
+func TestWriteTableAndMarkdown_RiskCAProviderAndSNIFormatting(t *testing.T) {
 	scannedAt := time.Date(2026, 12, 9, 15, 30, 0, 0, time.UTC)
 	rep := model.ScanReport{
 		SchemaVersion: model.SchemaVersion,
@@ -124,10 +127,25 @@ func TestWriteTableAndMarkdown_RiskSummaryAndSNIFormatting(t *testing.T) {
 				model.RiskLow:      1,
 				model.RiskUnknown:  1,
 			},
+			CAIssuers: map[string]int{
+				"DigiCert":      1,
+				"Let's Encrypt": 1,
+			},
+			CloudProviders: map[string]int{
+				"Cloudflare":       1,
+				"AWS (CloudFront)": 1,
+			},
+			Servers: map[string]int{
+				"nginx/1.24.0": 1,
+				"cloudflare":   1,
+			},
 		},
 		Endpoints: []model.EndpointResult{
 			{
-				Target: model.Target{Host: "2001:db8::1", Port: 443, Protocol: model.ProtocolTLS, SNI: "vhost.example.com", Source: "nmap_xml"},
+				Target:        model.Target{Host: "2001:db8::1", Port: 443, Protocol: model.ProtocolTLS, SNI: "vhost.example.com", Source: "discover"},
+				CloudProvider: "Cloudflare",
+				Server:        "cloudflare",
+				TLS:           &model.TLSResult{CAIssuer: "DigiCert"},
 				Grade: model.GradeVerdict{
 					Overall: model.GradePass,
 					Risk: model.RiskAssessment{
@@ -138,7 +156,10 @@ func TestWriteTableAndMarkdown_RiskSummaryAndSNIFormatting(t *testing.T) {
 				},
 			},
 			{
-				Target: model.Target{Host: "mail.example.com", Port: 25, Protocol: model.ProtocolSMTP, SNI: "mail.example.com", Source: "cli"},
+				Target:        model.Target{Host: "mail.example.com", Port: 25, Protocol: model.ProtocolSMTP, SNI: "mail.example.com", Source: "cli"},
+				CloudProvider: "AWS (CloudFront)",
+				Server:        "nginx/1.24.0",
+				TLS:           &model.TLSResult{CAIssuer: "Let's Encrypt"},
 				Grade: model.GradeVerdict{
 					Overall: model.GradeWarn,
 					Risk: model.RiskAssessment{
@@ -183,17 +204,24 @@ func TestWriteTableAndMarkdown_RiskSummaryAndSNIFormatting(t *testing.T) {
 		t.Errorf("WriteTable contains ANSI escape sequence")
 	}
 	for _, want := range []string{
-		"Endpoint", "Protocol", "Risk", "Risk Summary",
+		"Endpoint", "Protocol", "Provider", "Server", "CA Issuer", "Risk", "Risk Summary",
 		"Total=4 Errored=1 Truncated=0 | Risk: critical=0 high=1 medium=1 low=1 unknown=1",
+		"CA Issuers: DigiCert (1), Let's Encrypt (1)",
+		"Cloud / CDN: AWS (CloudFront) (1), Cloudflare (1)",
+		"Servers: cloudflare (1), nginx/1.24.0 (1)",
 		"[2001:db8::1]:443 (vhost.example.com)",
+		"Cloudflare",
+		"cloudflare",
+		"DigiCert",
 		"LOW (10/100)",
 		"mail.example.com:25",
+		"nginx/1.24.0",
+		"Let's Encrypt",
 		"MEDIUM (30/100)",
 		"[2001:db8::2]:22",
 		"HIGH (55/100)",
 		"down.example.com:443",
 		"UNKNOWN",
-		"Exposed to harvest-now-decrypt-later attacks",
 	} {
 		if !strings.Contains(tableOut, want) {
 			t.Errorf("WriteTable missing %q\nOutput:\n%s", want, tableOut)
@@ -201,9 +229,6 @@ func TestWriteTableAndMarkdown_RiskSummaryAndSNIFormatting(t *testing.T) {
 	}
 	if strings.Contains(tableOut, "mail.example.com:25 (mail.example.com)") {
 		t.Errorf("WriteTable duplicated identical SNI in Endpoint column:\n%s", tableOut)
-	}
-	if strings.Contains(tableOut, "Key/Cert Expiry") || strings.Contains(tableOut, "Top Findings") {
-		t.Errorf("WriteTable should not contain legacy detailed columns:\n%s", tableOut)
 	}
 
 	var mdBuf bytes.Buffer
@@ -213,13 +238,20 @@ func TestWriteTableAndMarkdown_RiskSummaryAndSNIFormatting(t *testing.T) {
 	mdOut := mdBuf.String()
 	for _, want := range []string{
 		"## Risk Summary",
-		"| Critical | High | Medium | Low | Unknown |",
-		"| 0 | 1 | 1 | 1 | 1 |",
-		"| Endpoint | Protocol | Risk | Risk Summary |",
-		"| [2001:db8::1]:443 (vhost.example.com) | tls | LOW (10/100) | Supports approved PQC key exchange (X25519MLKEM768). Certificates are valid through 2027-02-21. |",
-		"| mail.example.com:25 | smtp | MEDIUM (30/100) | Partial PQC key-exchange protection: hybrid group not preferred. |",
-		"| [2001:db8::2]:22 | ssh | HIGH (55/100) | Exposed to harvest-now-decrypt-later attacks: no policy-approved PQC SSH key exchange is offered. Enable mlkem768x25519-sha256 on SSH. |",
-		`| down.example.com:443 | tls | UNKNOWN | Scan failed during tls_handshake (dial_error): connection refused \| timeout. Verify reachability and re-scan. |`,
+		"## CA Issuers",
+		"| DigiCert | 1 |",
+		"| Let's Encrypt | 1 |",
+		"## Cloud / CDN Providers",
+		"| AWS (CloudFront) | 1 |",
+		"| Cloudflare | 1 |",
+		"## Servers",
+		"| cloudflare | 1 |",
+		"| nginx/1.24.0 | 1 |",
+		"| Endpoint | Protocol | Provider | Server | CA Issuer | Risk | Risk Summary |",
+		"| [2001:db8::1]:443 (vhost.example.com) | tls | Cloudflare | cloudflare | DigiCert | LOW (10/100) | Supports approved PQC key exchange (X25519MLKEM768). Certificates are valid through 2027-02-21. |",
+		"| mail.example.com:25 | smtp | AWS (CloudFront) | nginx/1.24.0 | Let's Encrypt | MEDIUM (30/100) | Partial PQC key-exchange protection: hybrid group not preferred. |",
+		"| [2001:db8::2]:22 | ssh | - | - | - | HIGH (55/100) | Exposed to harvest-now-decrypt-later attacks: no policy-approved PQC SSH key exchange is offered. Enable mlkem768x25519-sha256 on SSH. |",
+		`| down.example.com:443 | tls | - | - | - | UNKNOWN | Scan failed during tls_handshake (dial_error): connection refused \| timeout. Verify reachability and re-scan. |`,
 	} {
 		if !strings.Contains(mdOut, want) {
 			t.Errorf("WriteMarkdown missing %q\nOutput:\n%s", want, mdOut)

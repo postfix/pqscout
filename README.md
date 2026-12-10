@@ -19,9 +19,11 @@
   - **TCP STARTTLS** (`smtp`, `imap`, `pop3`, `ldap`, `ftp`): Native protocol upgrades followed by full TLS/PQC/X.509 inspection.
   - **SSH** (`ssh://`): Unauthenticated `KEXINIT` and host-key / OpenSSH host-certificate inspection (`mlkem768x25519-sha256`, `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`, `sntrup761x25519-sha512`, RSA/ECDSA/Ed25519/PQC host keys, certificate lifetimes).
   - **IPsec VPN Gateways** (`ike://` UDP/500 & `ike-natt://` UDP/4500): Unauthenticated IKEv2 `IKE_SA_INIT` probing (with transparent RFC 7296 `COOKIE` and `INVALID_KE_PAYLOAD` retries), RFC 9370 `ADDKE1` / pure **ML-KEM-1024 / 768 / 512** detection, RFC 8784 `USE_PPK` detection, classical cipher/DH/PRF/integrity checks, and legacy **IKEv1** detection.
-- **Executive-ready terminal view + complete JSON output**: Default `table` and `markdown` outputs display a **0–100 Risk Score** and **1–2 plain-English sentences** describing the risk and next migration step, while `--format json` / `--json-out` exports every cipher, group, certificate, key, and split policy dimension (`schema_version: "1.0"`).
-- **Safe at perimeter scale (thousands of hosts)**: Bounded DNS pre-resolution, IP-lane fairness (`<= 1` active target per IP), per-IP pacing, per-target probe budgets, and 3-strike dial circuit breakers.
-- **Zero external dependencies at runtime**: Static `CGO_ENABLED=0` binary — no `openssl`, `nmap`, `sslyze`, or `ike-scan` required.
+- **CA Issuer, Cloud/CDN/Gateway & Server Attribution**: Automatically extracts normalized Certificate Authority names (`DigiCert`, `Let's Encrypt`, `Google Trust Services`, `Sectigo`, `Amazon Trust Services`, internal CAs) so teams can verify CA PQC-issuance readiness; attributes IPs/CNAMEs/headers to **Cloudflare (CDN/WAF & Zero Trust Access/Tunnel/Gateway)**, **AWS (CloudFront / ALB / API Gateway / EC2)**, **GCP (Cloud LB / GKE Gateway / Cloud Run / GFE)**, **Azure**, **Fastly**, and **Akamai**; and identifies web/SSH server banners (`nginx`, `Apache`, `envoy`, `cloudflare`, `OpenSSH`, etc.).
+- **Executive HTML, Markdown, Table & JSON Reports**: Generates a self-contained single-page **HTML executive dashboard** (`--html-out` / `--format html`) with offline SVG charts (Risk donut, PQC compliance bars, CA Issuers, Cloud/CDN Providers, Servers) and an interactive searchable, filterable, sortable grid with CSV export; concise `table`/`markdown` views; and complete `json` output (`schema_version: "1.0"`).
+- **Native Domain Perimeter Discovery (`--domain`)**: Built-in pure-Go perimeter pipeline (uses `subfinder`/`dnsx` when installed with built-in CT + direct UDP DNS fallbacks, followed by a rate-limited TCP connect port scanner strictly on PQC ports — no `nmap -sV` network flooding and zero Python dependency).
+- **Safe at perimeter scale (thousands of hosts)**: Deduplicated DNS pre-resolution with direct UDP resolver bypass (never hangs `systemd-resolved`), IP-lane fairness (`<= 1` active target per IP), per-IP pacing, per-target probe budgets, and 3-strike dial circuit breakers.
+- **Zero external runtime dependencies**: Static `CGO_ENABLED=0` single binary — no Python, `openssl`, `nmap`, `sslyze`, or `ike-scan` required.
 
 ---
 
@@ -69,6 +71,9 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=dev" -o bin/pqs
 ```bash
 # Scan a single HTTPS endpoint (concise Risk Score + summary on stdout)
 pqscout example.com
+
+# Full native domain perimeter assessment with executive HTML, Markdown, and JSON reports
+pqscout --domain example.com --policy nist --concurrency 64 --html-out report.html --md-out report.md --json-out report.json
 
 # Scan mixed TLS, QUIC/HTTP3, DTLS, OpenVPN, IPsec, SSH, and SMTP STARTTLS endpoints
 pqscout https://example.com quic://example.com dtls://vpn.example.com openvpn://vpn.example.com ike://vpn.example.com ssh://bastion.example.com --json-out report.json
@@ -206,24 +211,19 @@ nmap -sS -sU -sV -p T:21,22,25,110,143,389,443,465,587,636,990,993,995,1194,8443
 pqscout --nmap-xml perimeter.xml --concurrency 64 --json-out nmap-pqc.json
 ```
 
-### 4. Automated CT Discovery + Nmap + Platform Remediation (`scripts/perimeter-assess.py`)
-For full domain-level perimeter assessments, [scripts/perimeter-assess.py](./scripts/perimeter-assess.py) (Python 3.10+ stdlib only, zero pip dependencies) automates the entire pipeline:
-1. Discovers subdomains for a target domain using **`subfinder`** (when installed, covering thousands of hosts across CT and passive sources in seconds) or parallel built-in CT/passive providers (**Cert Spotter**, **`crt.sh`** with `exclude=expired`, **urlscan.io**, **RapidDNS**, **HackerTarget**), then concurrently filters to DNS-resolvable live hosts.
-2. Runs **`nmap -sV --version-light`** strictly on PQC-relevant TCP ports (`21,22,25,110,143,389,443,465,587,636,990,993,995,1194,8443`, plus UDP `443,500,1194,4500` with `--include-udp` when run as root).
-3. Feeds the `nmap` XML (plus automatic `quic://<host>:443` targets) into **`pqscout`**.
-4. Fingerprints the edge/service platform (**Cloudflare WAF/CDN**, **AWS CloudFront/ALB**, **GCP Cloud Load Balancer/Cloud Armor**, **Azure Front Door**, **Akamai**, **Fastly**, **Imperva**, **Nginx**, **Apache**, **HAProxy**, **Envoy**, **Caddy**, **IIS**, **F5 BIG-IP**, **Palo Alto GlobalProtect**, **Cisco AnyConnect/ASA/FTD**, **Fortinet FortiGate**, **Ivanti/Pulse**, **strongSwan**, **OpenVPN**, **OpenSSH**, **Postfix**, **Exim**, **Exchange**, **Dovecot**, **OpenLDAP**, **FTP**).
-5. Writes an enriched **`remediation.json`** and a grouped, platform-specific **`remediation.md`** with concrete config/upgrade recommendations per platform.
+### 4. Native Domain Perimeter Discovery (`--domain`)
+For full domain-level perimeter assessments, pass `--domain example.com` directly to `pqscout` (no Python wrapper or `nmap -sV` required):
+1. **Subdomain enumeration**: Uses `subfinder` when installed in `PATH` or `~/go/bin`, automatically falling back to built-in parallel passive CT/DNS HTTP sources.
+2. **High-concurrency DNS resolution**: Uses `dnsx` when installed, falling back to a direct pure-Go UDP resolver (`1.1.1.1`/`8.8.8.8`) that never stalls `systemd-resolved`, and filters to globally routable public IPs.
+3. **Quiet, rate-limited TCP port scanning**: Scans unique public IPs strictly on the 15 PQC ports (`21,22,25,110,143,389,443,465,587,636,990,993,995,1194,8443`, or custom `--ports`) using the built-in pure-Go TCP connect scanner (or `--portscanner naabu` in connect mode) — zero service-probe flooding.
+4. **Full PQC + CA + Cloud/CDN + Server Assessment**: Expands open ports back to per-SNI targets, inspects TLS/STARTTLS/SSH/QUIC/OpenVPN, identifies Cloud/CDN/Gateway providers & web servers, extracts CA issuer names, and writes executive HTML / Markdown / JSON reports.
 
 ```bash
-# Full CT -> nmap -> pqscout -> platform remediation audit
-./scripts/perimeter-assess.py example.com --policy nist --concurrency 64 --out-dir ./pqc-audit-example
+# End-to-end perimeter assessment -> executive HTML dashboard + JSON
+pqscout --domain example.com --policy nist --concurrency 64 --html-out perimeter.html --json-out perimeter.json
 
-# Include UDP IPsec/DTLS/OpenVPN port scanning (requires root for nmap -sU)
-sudo ./scripts/perimeter-assess.py example.com --include-udp --policy cnsa2
-
-# Reuse an existing nmap XML or pqscout.json without re-scanning
-./scripts/perimeter-assess.py example.com --nmap-xml ./perimeter.xml --policy nist
-./scripts/perimeter-assess.py example.com --nmap-xml ./perimeter.xml --pqscout-json ./pqscout.json
+# Restrict to HTTPS/8443/SSH, include QUIC/HTTP3, and use naabu connect-mode scanner
+pqscout --domain example.com --ports 22,443,8443 --include-quic --portscanner naabu --portscan-rate 500 --html-out perimeter.html
 ```
 
 ---
@@ -274,15 +274,24 @@ classical_hygiene:
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
+| `--domain` | `""` | Comma-separated root domains for native perimeter discovery (CT/subfinder + DNS + rate-limited PQC port scan). |
+| `--ports` | `21,22,...,8443` | Comma-separated TCP ports for `--domain` discovery (defaults to the 15 PQC ports). |
+| `--portscanner` | `builtin` | Port scanner backend for `--domain` discovery: `builtin` (pure-Go TCP connect) or `naabu`. |
+| `--portscan-rate` | `500` | Maximum TCP connect dials per second during `--domain` discovery (`> 0`). |
+| `--include-quic` | `false` | Also probe `quic://` (HTTP/3) on every open TCP 443 host discovered via `--domain`. |
+| `--dns-servers` | `""` | Comma-separated DNS servers (e.g. `1.1.1.1:53,8.8.8.8:53`) to bypass `systemd-resolved`. |
 | `--targets` | `""` | Path to newline-delimited target file (`1 MiB` max). |
 | `--nmap-xml` | `""` | Path to `nmap -oX` XML file (`64 MiB` max). |
 | `--policy` | `nist` | Built-in policy profile: `nist`, `cnsa2`, or `bsi-anssi`. |
 | `--policy-file` | `""` | Custom YAML or JSON policy override file (`1 MiB` max). |
 | `--ca-bundle` | `""` | PEM CA bundle replacing system roots for X.509 trust verification (`1 MiB` max). |
 | `--ehlo-host` | `pqscout.local` | FQDN sent in SMTP `EHLO` during STARTTLS upgrades. |
-| `--format` | `table` | Stdout format: `table` (concise Risk Score + summary), `markdown`, or `json` (full details). |
+| `--format` | `table` | Stdout format: `table`, `markdown`, `json`, or `html`. |
 | `--json-out` | `""` | Write canonical JSON (`schema_version: "1.0"`) report with full details to file. |
 | `--md-out` | `""` | Write Markdown summary report to file. |
+| `--html-out` | `""` | Write self-contained single-page executive HTML dashboard report to file. |
+| `--no-cloud-detect` | `false` | Disable Cloud/CDN/Gateway IP, CNAME, PTR, and HTTP header attribution. |
+| `--no-http-probe` | `false` | Disable the single non-redirecting `HEAD /` TLS probe used for gateway & web server header detection. |
 | `--concurrency` | `16` | Maximum concurrent worker goroutines (`> 0`; at most 1 active target per IP lane). |
 | `--per-host-delay` | `25ms` | Minimum delay between consecutive probes to the same resolved IP (`>= 0`). |
 | `--timeout` | `5s` | Absolute per-probe socket deadline (`> 0`). |

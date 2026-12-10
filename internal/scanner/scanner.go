@@ -17,11 +17,14 @@ import (
 )
 
 const (
-	defaultConcurrency      = 16
-	defaultProbeTimeout     = 5 * time.Second
-	defaultTargetTimeout    = 60 * time.Second
-	defaultMaxProbesPerHost = 120
-	circuitBreakerThreshold = 3
+	defaultConcurrency        = 16
+	defaultMaxDNSConcurrency  = 32
+	directResolverThreshold   = 8
+	directFallbackConcurrency = 4
+	defaultProbeTimeout       = 5 * time.Second
+	defaultTargetTimeout      = 60 * time.Second
+	defaultMaxProbesPerHost   = 120
+	circuitBreakerThreshold   = 3
 )
 
 type DialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -36,6 +39,7 @@ type Config struct {
 	MaxProbesPerHost int
 	Dialer           DialContextFunc
 	Resolver         LookupIPFunc
+	DNSServers       []string
 }
 
 type Runner struct {
@@ -62,14 +66,111 @@ func NewRunner(cfg Config, probers map[model.Protocol]model.Prober) *Runner {
 	if cfg.Dialer == nil {
 		cfg.Dialer = (&net.Dialer{}).DialContext
 	}
-	if cfg.Resolver == nil {
-		cfg.Resolver = net.DefaultResolver.LookupNetIP
+	if len(cfg.DNSServers) > 0 {
+		cfg.DNSServers = slices.Clone(cfg.DNSServers)
 	}
 	copiedProbers := make(map[model.Protocol]model.Prober, len(probers))
 	maps.Copy(copiedProbers, probers)
 	return &Runner{
 		cfg:     cfg,
 		probers: copiedProbers,
+	}
+}
+
+// NewDirectResolver returns a LookupIPFunc using Go's pure-Go DNS resolver
+// against servers (defaulting to 1.1.1.1:53 and 8.8.8.8:53), falling back to
+// net.DefaultResolver for internal or /etc/hosts names.
+func NewDirectResolver(servers []string) LookupIPFunc {
+	return newDirectResolverWithFallback(servers, net.DefaultResolver.LookupNetIP)
+}
+
+func normalizeDNSServers(servers []string) []string {
+	var out []string
+	for _, raw := range servers {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if _, _, err := net.SplitHostPort(s); err == nil {
+			out = append(out, s)
+			continue
+		}
+		out = append(out, net.JoinHostPort(strings.Trim(s, "[]"), "53"))
+	}
+	if len(out) == 0 {
+		return []string{"1.1.1.1:53", "8.8.8.8:53"}
+	}
+	return out
+}
+
+func newDirectResolverWithFallback(servers []string, fallback LookupIPFunc) LookupIPFunc {
+	normalized := normalizeDNSServers(servers)
+	resolvers := make([]*net.Resolver, len(normalized))
+	for i, srv := range normalized {
+		serverAddr := srv
+		resolvers[i] = &net.Resolver{
+			PreferGo: true,
+			Dial: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
+				d := net.Dialer{Timeout: 2 * time.Second}
+				return d.DialContext(dialCtx, network, serverAddr)
+			},
+		}
+	}
+	// Cap fallback concurrency so systemd-resolved never receives a burst on NXDOMAIN floods.
+	fallbackSem := make(chan struct{}, directFallbackConcurrency)
+
+	return func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+		var lastErr error
+		for _, res := range resolvers {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			perTry := 2 * time.Second
+			if dl, ok := ctx.Deadline(); ok {
+				rem := time.Until(dl)
+				if rem <= 0 {
+					return nil, context.DeadlineExceeded
+				}
+				if len(resolvers) > 1 && rem/2 < perTry {
+					perTry = max(rem/2, 200*time.Millisecond)
+				} else if rem < perTry {
+					perTry = rem
+				}
+			}
+			tryCtx, cancel := context.WithTimeout(ctx, perTry)
+			addrs, err := res.LookupNetIP(tryCtx, network, host)
+			cancel()
+			if err == nil && len(addrs) > 0 {
+				return addrs, nil
+			}
+			if err != nil {
+				lastErr = err
+				var dnsErr *net.DNSError
+				if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+					break
+				}
+			}
+		}
+
+		if fallback != nil && ctx.Err() == nil {
+			select {
+			case fallbackSem <- struct{}{}:
+				defer func() { <-fallbackSem }()
+				addrs, err := fallback(ctx, network, host)
+				if err == nil && len(addrs) > 0 {
+					return addrs, nil
+				}
+				if err != nil {
+					return nil, err
+				}
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
 	}
 }
 
@@ -471,67 +572,110 @@ func extractRemoteIP(addr net.Addr) string {
 	return ""
 }
 
+func (r *Runner) shouldUseDirectResolver(uniqueHostCount int) bool {
+	return len(r.cfg.DNSServers) > 0 || uniqueHostCount > directResolverThreshold
+}
+
+func (r *Runner) selectPreResolver(uniqueHostCount int) LookupIPFunc {
+	if r.cfg.Resolver != nil {
+		return r.cfg.Resolver
+	}
+	if r.shouldUseDirectResolver(uniqueHostCount) {
+		return NewDirectResolver(r.cfg.DNSServers)
+	}
+	return net.DefaultResolver.LookupNetIP
+}
+
 func (r *Runner) preResolve(ctx context.Context, targets []model.Target, results []model.EndpointResult) []resolvedTarget {
 	type resolveOutcome struct {
 		ok           bool
 		laneKey      string
 		candidateIPs []netip.Addr
 	}
+	type hostGroup struct {
+		host    string
+		indices []int
+	}
+
 	outcomes := make([]resolveOutcome, len(targets))
+	groupIndex := make(map[string]int)
+	var groups []hostGroup
 
-	var wg sync.WaitGroup
-	jobs := make(chan int)
-	workers := min(r.cfg.Concurrency, len(targets))
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				host := strings.Trim(targets[idx].Host, "[]")
-				if addr, err := netip.ParseAddr(host); err == nil {
-					unmapped := addr.Unmap()
-					outcomes[idx] = resolveOutcome{
-						ok:           true,
-						laneKey:      "ip:" + unmapped.String(),
-						candidateIPs: []netip.Addr{unmapped},
-					}
-					continue
-				}
-
-				start := time.Now()
-				lookupCtx, cancel := context.WithTimeout(ctx, r.cfg.ProbeTimeout)
-				addrs, err := r.cfg.Resolver(lookupCtx, "ip", host)
-				cancel()
-				if err != nil || len(addrs) == 0 {
-					msg := "no IP addresses returned"
-					if err != nil {
-						msg = err.Error()
-					}
-					results[idx].ScannedAt = start.UTC()
-					results[idx].DurationMS = time.Since(start).Milliseconds()
-					results[idx].Error = &model.EndpointError{
-						Code:    "dns_error",
-						Stage:   "resolve",
-						Message: msg,
-					}
-					continue
-				}
-
-				canon := canonicalIPs(addrs)
-				outcomes[idx] = resolveOutcome{
-					ok:           true,
-					laneKey:      "dns:" + joinIPs(canon),
-					candidateIPs: canon,
-				}
+	for idx, t := range targets {
+		host := strings.Trim(t.Host, "[]")
+		if addr, err := netip.ParseAddr(host); err == nil {
+			unmapped := addr.Unmap()
+			outcomes[idx] = resolveOutcome{
+				ok:           true,
+				laneKey:      "ip:" + unmapped.String(),
+				candidateIPs: []netip.Addr{unmapped},
 			}
-		}()
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(host))
+		if gIdx, exists := groupIndex[key]; exists {
+			groups[gIdx].indices = append(groups[gIdx].indices, idx)
+		} else {
+			groupIndex[key] = len(groups)
+			groups = append(groups, hostGroup{
+				host:    host,
+				indices: []int{idx},
+			})
+		}
 	}
 
-	for i := range targets {
-		jobs <- i
+	if len(groups) > 0 {
+		resolver := r.selectPreResolver(len(groups))
+		workers := min(r.cfg.Concurrency, min(defaultMaxDNSConcurrency, len(groups)))
+		jobs := make(chan hostGroup)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for grp := range jobs {
+					start := time.Now()
+					lookupCtx, cancel := context.WithTimeout(ctx, r.cfg.ProbeTimeout)
+					addrs, err := resolver(lookupCtx, "ip", grp.host)
+					cancel()
+					if err != nil || len(addrs) == 0 {
+						msg := "no IP addresses returned"
+						if err != nil {
+							msg = err.Error()
+						}
+						scannedAt := start.UTC()
+						durMS := time.Since(start).Milliseconds()
+						for _, idx := range grp.indices {
+							results[idx].ScannedAt = scannedAt
+							results[idx].DurationMS = durMS
+							results[idx].Error = &model.EndpointError{
+								Code:    "dns_error",
+								Stage:   "resolve",
+								Message: msg,
+							}
+						}
+						continue
+					}
+
+					canon := canonicalIPs(addrs)
+					laneKey := "dns:" + joinIPs(canon)
+					for _, idx := range grp.indices {
+						outcomes[idx] = resolveOutcome{
+							ok:           true,
+							laneKey:      laneKey,
+							candidateIPs: canon,
+						}
+					}
+				}
+			}()
+		}
+
+		for _, grp := range groups {
+			jobs <- grp
+		}
+		close(jobs)
+		wg.Wait()
 	}
-	close(jobs)
-	wg.Wait()
 
 	resolved := make([]resolvedTarget, 0, len(targets))
 	for i, o := range outcomes {

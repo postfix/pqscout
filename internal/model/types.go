@@ -125,7 +125,7 @@ type Target struct {
 	Port         int      `json:"port"`
 	Protocol     Protocol `json:"protocol"`
 	SNI          string   `json:"sni,omitempty"`
-	Source       string   `json:"source"` // "cli" | "file" | "nmap_xml"
+	Source       string   `json:"source"` // "cli" | "file" | "nmap_xml" | "discover"
 	InitWarnings []string `json:"-"`      // copied into EndpointResult.Warnings at scan start
 }
 
@@ -154,6 +154,9 @@ type Summary struct {
 	KEXHNDL          map[GradeStatus]int `json:"kex_hndl"`          // all 4 keys initialized to 0
 	AuthLifetime     map[GradeStatus]int `json:"auth_lifetime"`     // all 4 keys initialized to 0
 	ClassicalHygiene map[GradeStatus]int `json:"classical_hygiene"` // all 4 keys initialized to 0
+	CAIssuers        map[string]int      `json:"ca_issuers,omitempty"`
+	CloudProviders   map[string]int      `json:"cloud_providers,omitempty"`
+	Servers          map[string]int      `json:"servers,omitempty"`
 }
 
 type ScanReport struct {
@@ -166,6 +169,8 @@ type ScanReport struct {
 type EndpointResult struct {
 	Target          Target         `json:"target"`
 	ResolvedIP      string         `json:"resolved_ip,omitempty"`
+	CloudProvider   string         `json:"cloud_provider,omitempty"`
+	Server          string         `json:"server,omitempty"`
 	ScannedAt       time.Time      `json:"scanned_at"`
 	DurationMS      int64          `json:"duration_ms"`
 	ProbesSent      int            `json:"probes_sent"`
@@ -229,6 +234,7 @@ type TLSResult struct {
 	AcceptedVersions     []string          `json:"accepted_versions,omitempty"`
 	AcceptedCiphers      []CipherSuiteInfo `json:"accepted_ciphers,omitempty"`
 	SupportedGroups      []NamedGroupInfo  `json:"supported_groups,omitempty"`
+	CAIssuer             string            `json:"ca_issuer,omitempty"`
 	CertChain            []CertInfo        `json:"cert_chain,omitempty"`
 	ChainTrust           *ChainTrustInfo   `json:"chain_trust,omitempty"`
 }

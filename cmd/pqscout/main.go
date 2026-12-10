@@ -10,17 +10,25 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/postfix/pqscout/internal/certinspect"
+	"github.com/postfix/pqscout/internal/cloudip"
+	"github.com/postfix/pqscout/internal/discover"
 	"github.com/postfix/pqscout/internal/dtlsprobe"
 	"github.com/postfix/pqscout/internal/ikeprobe"
 	"github.com/postfix/pqscout/internal/model"
 	"github.com/postfix/pqscout/internal/openvpnprobe"
 	"github.com/postfix/pqscout/internal/policy"
+	"github.com/postfix/pqscout/internal/portscan"
 	"github.com/postfix/pqscout/internal/quicprobe"
 	"github.com/postfix/pqscout/internal/report"
 	"github.com/postfix/pqscout/internal/scanner"
@@ -34,6 +42,24 @@ const maxCABundleBytes = 1 << 20 // 1 MiB
 // version is overridden at build time via -ldflags "-X main.version=...".
 var version = "dev"
 
+// Package-level hooks allow unit tests to run completely offline without network discovery or feed fetches.
+var (
+	discoverFunc       = discover.Run
+	loadCloudFeedsFunc = defaultLoadCloudFeeds
+	cloudDetectPTR     = true
+	cloudDetectCNAME   = true
+	cloudDetectHTTP    = true
+)
+
+func defaultLoadCloudFeeds(ctx context.Context, d *cloudip.Detector) {
+	if os.Getenv("PQSCOUT_OFFLINE") == "1" {
+		return
+	}
+	feedCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	d.LoadCloudFeeds(feedCtx)
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
@@ -44,6 +70,14 @@ func main() {
 type cliOptions struct {
 	targetsFile      string
 	nmapXMLFile      string
+	domains          string
+	ports            string
+	portScanner      string
+	portScanRate     int
+	includeQUIC      bool
+	dnsServers       string
+	noCloudDetect    bool
+	noHTTPProbe      bool
 	policyName       string
 	policyFile       string
 	caBundle         string
@@ -51,6 +85,7 @@ type cliOptions struct {
 	format           string
 	jsonOut          string
 	mdOut            string
+	htmlOut          string
 	concurrency      int
 	perHostDelay     time.Duration
 	timeout          time.Duration
@@ -76,11 +111,43 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 3
 	}
 
-	loadRes, err := targets.Load(positional, opts.targetsFile, opts.nmapXMLFile)
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "error loading targets: %v\n", err)
-		return 3
+	domains := parseCommaList(opts.domains)
+	var loadRes targets.LoadResult
+	var err error
+	if len(domains) == 0 || len(positional) > 0 || opts.targetsFile != "" || opts.nmapXMLFile != "" {
+		loadRes, err = targets.Load(positional, opts.targetsFile, opts.nmapXMLFile)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error loading targets: %v\n", err)
+			return 3
+		}
 	}
+
+	var discoveredTargets []model.Target
+	if len(domains) > 0 {
+		ports, pErr := portscan.ParsePorts(opts.ports)
+		if pErr != nil {
+			_, _ = fmt.Fprintf(stderr, "error parsing --ports: %v\n", pErr)
+			return 3
+		}
+		discoveredTargets, _, err = discoverFunc(ctx, discover.Options{
+			Domains:      domains,
+			Ports:        ports,
+			IncludeQUIC:  opts.includeQUIC,
+			PortScanner:  opts.portScanner,
+			PortScanRate: opts.portScanRate,
+			Progress:     stderr,
+		})
+		if ctx.Err() != nil {
+			_, _ = fmt.Fprintf(stderr, "scan cancelled: %v\n", ctx.Err())
+			return 2
+		}
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error discovering targets: %v\n", err)
+			return 3
+		}
+	}
+
+	scanTargets := mergeTargets(loadRes.Targets, discoveredTargets)
 
 	pol, err := policy.Load(opts.policyName, opts.policyFile)
 	if err != nil {
@@ -125,16 +192,31 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		ProbeTimeout:     opts.timeout,
 		TargetTimeout:    opts.targetTimeout,
 		MaxProbesPerHost: opts.maxProbesPerHost,
+		DNSServers:       parseCommaList(opts.dnsServers),
 	}
 
 	scanStart := time.Now().UTC()
-	endpoints := scanner.NewRunner(cfg, probers).Run(ctx, loadRes.Targets)
+	endpoints := scanner.NewRunner(cfg, probers).Run(ctx, scanTargets)
 	if ctx.Err() != nil {
 		_, _ = fmt.Fprintf(stderr, "scan cancelled: %v\n", ctx.Err())
 		return 2
 	}
 
-	scanReport := buildReport(scanStart, loadRes.SkippedNmapPorts, len(loadRes.Targets), pol, endpoints)
+	if !opts.noCloudDetect && len(endpoints) > 0 {
+		detector := cloudip.NewDetector()
+		loadCloudFeedsFunc(ctx, detector)
+		detector.EnrichEndpointsWithOptions(ctx, endpoints, cloudip.EnrichOptions{
+			DoPTR:       cloudDetectPTR,
+			DoCNAME:     cloudDetectCNAME,
+			DoHTTPProbe: cloudDetectHTTP && !opts.noHTTPProbe,
+		})
+		if ctx.Err() != nil {
+			_, _ = fmt.Fprintf(stderr, "scan cancelled: %v\n", ctx.Err())
+			return 2
+		}
+	}
+
+	scanReport := buildReport(scanStart, loadRes.SkippedNmapPorts, len(scanTargets), pol, endpoints)
 
 	if opts.jsonOut != "" {
 		if err := writeReportFile(opts.jsonOut, func(w io.Writer) error {
@@ -149,6 +231,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return report.WriteMarkdown(w, scanReport)
 		}); err != nil {
 			_, _ = fmt.Fprintf(stderr, "error writing Markdown report %q: %v\n", opts.mdOut, err)
+			return 3
+		}
+	}
+	if opts.htmlOut != "" {
+		if err := writeReportFile(opts.htmlOut, func(w io.Writer) error {
+			return report.WriteHTML(w, scanReport)
+		}); err != nil {
+			_, _ = fmt.Fprintf(stderr, "error writing HTML report %q: %v\n", opts.htmlOut, err)
 			return 3
 		}
 	}
@@ -173,6 +263,9 @@ func buildReport(scanStart time.Time, skippedNmapPorts, targetsTotal int, pol po
 	}
 
 	for i := range endpoints {
+		if endpoints[i].TLS != nil && endpoints[i].TLS.CAIssuer == "" && len(endpoints[i].TLS.CertChain) > 0 {
+			endpoints[i].TLS.CAIssuer = certinspect.ExtractCAIssuer(endpoints[i].TLS.CertChain[0])
+		}
 		endpoints[i].Grade = policy.Evaluate(endpoints[i], pol, now)
 		if endpoints[i].Error != nil {
 			summary.Errored++
@@ -189,6 +282,28 @@ func buildReport(scanStart time.Time, skippedNmapPorts, targetsTotal int, pol po
 			riskLevel = model.RiskUnknown
 		}
 		summary.Risk[riskLevel]++
+
+		if endpoints[i].TLS != nil && endpoints[i].TLS.CAIssuer != "" {
+			if summary.CAIssuers == nil {
+				summary.CAIssuers = make(map[string]int)
+			}
+			summary.CAIssuers[endpoints[i].TLS.CAIssuer]++
+		}
+		if endpoints[i].CloudProvider != "" {
+			if summary.CloudProviders == nil {
+				summary.CloudProviders = make(map[string]int)
+			}
+			summary.CloudProviders[endpoints[i].CloudProvider]++
+		}
+		if endpoints[i].Server == "" && endpoints[i].SSH != nil && endpoints[i].SSH.Banner != "" {
+			endpoints[i].Server = cloudip.SanitizeServerBanner(endpoints[i].SSH.Banner)
+		}
+		if endpoints[i].Server != "" {
+			if summary.Servers == nil {
+				summary.Servers = make(map[string]int)
+			}
+			summary.Servers[endpoints[i].Server]++
+		}
 	}
 
 	return model.ScanReport{
@@ -215,6 +330,8 @@ func renderStdout(w io.Writer, format string, scanReport model.ScanReport) error
 		return report.WriteMarkdown(w, scanReport)
 	case "json":
 		return report.WriteJSON(w, scanReport)
+	case "html":
+		return report.WriteHTML(w, scanReport)
 	default:
 		return fmt.Errorf("unsupported format %q", format)
 	}
@@ -282,13 +399,22 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, []string, int, boo
 
 	fs.StringVar(&opts.targetsFile, "targets", "", "Path to target list file")
 	fs.StringVar(&opts.nmapXMLFile, "nmap-xml", "", "Path to nmap XML output file")
+	fs.StringVar(&opts.domains, "domain", "", "Comma-separated domains for native perimeter discovery")
+	fs.StringVar(&opts.ports, "ports", "", "Comma-separated TCP ports for --domain discovery (default: 15 PQC ports)")
+	fs.StringVar(&opts.portScanner, "portscanner", "builtin", "Discovery TCP port scanner backend (builtin, naabu)")
+	fs.IntVar(&opts.portScanRate, "portscan-rate", 500, "Max dials/sec for discovery port scan")
+	fs.BoolVar(&opts.includeQUIC, "include-quic", false, "Also probe QUIC/HTTP3 on open TCP 443 hosts during --domain discovery")
+	fs.StringVar(&opts.dnsServers, "dns-servers", "", "Comma-separated DNS servers (e.g. 1.1.1.1:53,8.8.8.8:53) to bypass systemd-resolved")
+	fs.BoolVar(&opts.noCloudDetect, "no-cloud-detect", false, "Disable cloud/CDN IP attribution")
+	fs.BoolVar(&opts.noHTTPProbe, "no-http-probe", false, "Disable single HEAD / HTTP header probe for gateway/server detection")
 	fs.StringVar(&opts.policyName, "policy", "nist", "Built-in policy profile (nist, cnsa2, bsi-anssi)")
 	fs.StringVar(&opts.policyFile, "policy-file", "", "Path to custom YAML/JSON policy override file")
 	fs.StringVar(&opts.caBundle, "ca-bundle", "", "Path to PEM CA bundle replacing system roots")
 	fs.StringVar(&opts.ehloHost, "ehlo-host", "pqscout.local", "FQDN sent in SMTP EHLO")
-	fs.StringVar(&opts.format, "format", "table", "Stdout output format (table, markdown, json)")
+	fs.StringVar(&opts.format, "format", "table", "Stdout output format (table, markdown, json, html)")
 	fs.StringVar(&opts.jsonOut, "json-out", "", "Optional file path for JSON report")
 	fs.StringVar(&opts.mdOut, "md-out", "", "Optional file path for Markdown report")
+	fs.StringVar(&opts.htmlOut, "html-out", "", "Optional file path for self-contained HTML executive report")
 	fs.IntVar(&opts.concurrency, "concurrency", 16, "Max concurrent target lanes")
 	fs.DurationVar(&opts.perHostDelay, "per-host-delay", 25*time.Millisecond, "Minimum delay between probes to the same IP")
 	fs.DurationVar(&opts.timeout, "timeout", 5*time.Second, "Per-probe dial and I/O timeout")
@@ -322,9 +448,36 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, []string, int, boo
 
 func validateOptions(opts cliOptions) error {
 	switch opts.format {
-	case "table", "markdown", "json":
+	case "table", "markdown", "json", "html":
 	default:
-		return fmt.Errorf("invalid --format %q: must be table, markdown, or json", opts.format)
+		return fmt.Errorf("invalid --format %q: must be table, markdown, json, or html", opts.format)
+	}
+	switch opts.portScanner {
+	case "builtin", "naabu":
+	default:
+		return fmt.Errorf("invalid --portscanner %q: must be builtin or naabu", opts.portScanner)
+	}
+	if opts.portScanRate < 0 {
+		return fmt.Errorf("--portscan-rate must be >= 0, got %d", opts.portScanRate)
+	}
+	if strings.TrimSpace(opts.ports) != "" {
+		if _, err := portscan.ParsePorts(opts.ports); err != nil {
+			return fmt.Errorf("invalid --ports: %w", err)
+		}
+	}
+	if opts.domains != "" && len(parseCommaList(opts.domains)) == 0 {
+		return fmt.Errorf("invalid --domain %q: no domains specified", opts.domains)
+	}
+	if opts.dnsServers != "" {
+		servers := parseCommaList(opts.dnsServers)
+		if len(servers) == 0 {
+			return fmt.Errorf("invalid --dns-servers %q: no servers specified", opts.dnsServers)
+		}
+		for _, srv := range servers {
+			if err := validateDNSServer(srv); err != nil {
+				return fmt.Errorf("invalid --dns-servers entry %q: %w", srv, err)
+			}
+		}
 	}
 	if opts.concurrency <= 0 {
 		return fmt.Errorf("--concurrency must be > 0, got %d", opts.concurrency)
@@ -342,6 +495,72 @@ func validateOptions(opts cliOptions) error {
 		return fmt.Errorf("--max-probes-per-host must be > 0, got %d", opts.maxProbesPerHost)
 	}
 	return nil
+}
+
+func validateDNSServer(srv string) error {
+	if strings.ContainsAny(srv, " \t\r\n/") {
+		return fmt.Errorf("contains invalid whitespace or slash")
+	}
+	if host, portStr, err := net.SplitHostPort(srv); err == nil {
+		if strings.TrimSpace(host) == "" {
+			return fmt.Errorf("empty host")
+		}
+		port, pErr := strconv.Atoi(portStr)
+		if pErr != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("invalid port %q", portStr)
+		}
+		return nil
+	}
+	if addr, err := netip.ParseAddr(strings.Trim(srv, "[]")); err == nil && addr.IsValid() {
+		return nil
+	}
+	if strings.Contains(srv, ":") {
+		return fmt.Errorf("invalid host:port syntax")
+	}
+	return nil
+}
+
+func parseCommaList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, tok := range strings.Split(raw, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok != "" {
+			out = append(out, tok)
+		}
+	}
+	return out
+}
+
+func mergeTargets(explicit, discovered []model.Target) []model.Target {
+	if len(discovered) == 0 {
+		return explicit
+	}
+	type targetKey struct {
+		host     string
+		port     int
+		protocol model.Protocol
+		sni      string
+	}
+	seen := make(map[targetKey]struct{}, len(explicit)+len(discovered))
+	out := make([]model.Target, 0, len(explicit)+len(discovered))
+	add := func(t model.Target) {
+		k := targetKey{host: t.Host, port: t.Port, protocol: t.Protocol, sni: t.SNI}
+		if _, dup := seen[k]; dup {
+			return
+		}
+		seen[k] = struct{}{}
+		out = append(out, t)
+	}
+	for _, t := range explicit {
+		add(t)
+	}
+	for _, t := range discovered {
+		add(t)
+	}
+	return out
 }
 
 func loadCABundle(path string) (*x509.CertPool, error) {

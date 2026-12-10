@@ -2,9 +2,12 @@ package scanner
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/netip"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -623,5 +626,242 @@ func TestRunner_ContextCancellationAndEdgeCases(t *testing.T) {
 		if r.Error == nil {
 			t.Errorf("results[%d].Error = nil, want cancellation error", i)
 		}
+	}
+}
+
+func TestRunner_PreResolveDeduplicatesByHostnameAndCapsConcurrency(t *testing.T) {
+	var mu sync.Mutex
+	counts := make(map[string]int)
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+
+	cfg := Config{
+		Concurrency:      64,
+		ProbeTimeout:     time.Second,
+		TargetTimeout:    2 * time.Second,
+		MaxProbesPerHost: 5,
+		Resolver: func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			mu.Lock()
+			counts[host]++
+			mu.Unlock()
+			time.Sleep(10 * time.Millisecond)
+			if host == "bad.example.com" {
+				return nil, errors.New("nxdomain")
+			}
+			return []netip.Addr{netip.MustParseAddr("192.0.2.88")}, nil
+		},
+	}
+
+	probers := map[model.Protocol]model.Prober{
+		model.ProtocolTLS:  stubProber{fn: func(_ context.Context, _ model.DialFunc, _ model.Target, out *model.EndpointResult) { out.TLS = &model.TLSResult{} }},
+		model.ProtocolSMTP: stubProber{fn: func(_ context.Context, _ model.DialFunc, _ model.Target, out *model.EndpointResult) { out.TLS = &model.TLSResult{} }},
+		model.ProtocolSSH:  stubProber{fn: func(_ context.Context, _ model.DialFunc, _ model.Target, out *model.EndpointResult) { out.SSH = &model.SSHResult{} }},
+	}
+
+	// Build 40 unique hostnames plus duplicate ports on shared.example.com and bad.example.com.
+	targets := []model.Target{
+		{Host: "shared.example.com", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+		{Host: "shared.example.com", Port: 8443, Protocol: model.ProtocolTLS, Source: "cli"},
+		{Host: "shared.example.com", Port: 25, Protocol: model.ProtocolSMTP, Source: "cli"},
+		{Host: "bad.example.com", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+		{Host: "bad.example.com", Port: 22, Protocol: model.ProtocolSSH, Source: "cli"},
+	}
+	for i := range 38 {
+		targets = append(targets, model.Target{
+			Host:     "h" + string(rune('a'+(i/26))) + string(rune('a'+(i%26))) + ".example.com",
+			Port:     443,
+			Protocol: model.ProtocolTLS,
+			Source:   "cli",
+		})
+	}
+
+	results := NewRunner(cfg, probers).Run(context.Background(), targets)
+	if len(results) != len(targets) {
+		t.Fatalf("len(results) = %d, want %d", len(results), len(targets))
+	}
+
+	if got := counts["shared.example.com"]; got != 1 {
+		t.Errorf("shared.example.com lookup count = %d, want 1", got)
+	}
+	if got := counts["bad.example.com"]; got != 1 {
+		t.Errorf("bad.example.com lookup count = %d, want 1", got)
+	}
+	for i := range 3 {
+		if results[i].Error != nil || results[i].TLS == nil {
+			t.Errorf("shared target[%d] failed unexpectedly: %+v", i, results[i].Error)
+		}
+	}
+	for i := 3; i < 5; i++ {
+		if results[i].Error == nil || results[i].Error.Code != "dns_error" {
+			t.Errorf("bad target[%d] Error = %+v, want dns_error", i, results[i].Error)
+		}
+	}
+	if maxInFlight.Load() > defaultMaxDNSConcurrency {
+		t.Errorf("maxInFlight DNS lookups = %d, want <= %d", maxInFlight.Load(), defaultMaxDNSConcurrency)
+	}
+}
+
+func startMockDNSServer(t *testing.T, answers map[string][4]byte) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket udp: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 512)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n < 17 {
+				continue
+			}
+			// Parse QNAME starting at offset 12.
+			off := 12
+			var labels []string
+			for off < n {
+				l := int(buf[off])
+				off++
+				if l == 0 {
+					break
+				}
+				if off+l > n {
+					off = n
+					break
+				}
+				labels = append(labels, strings.ToLower(string(buf[off:off+l])))
+				off += l
+			}
+			if off+4 > n {
+				continue
+			}
+			qtype := binary.BigEndian.Uint16(buf[off : off+2])
+			qEnd := off + 4
+			qname := strings.Join(labels, ".")
+
+			resp := make([]byte, 0, 64)
+			resp = append(resp, buf[0], buf[1]) // ID
+			ip, found := answers[qname]
+			if !found {
+				// NXDOMAIN (RCODE=3), ANCOUNT=0
+				resp = append(resp, 0x81, 0x83, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+				resp = append(resp, buf[12:qEnd]...)
+			} else if qtype == 1 {
+				// A record hit
+				resp = append(resp, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00)
+				resp = append(resp, buf[12:qEnd]...)
+				resp = append(resp, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04)
+				resp = append(resp, ip[:]...)
+			} else {
+				// NODATA for AAAA (RCODE=0, ANCOUNT=0)
+				resp = append(resp, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+				resp = append(resp, buf[12:qEnd]...)
+			}
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = pc.Close()
+		<-done
+	})
+	return pc.LocalAddr().String()
+}
+
+func TestNewDirectResolver_MockUDPAndFallback(t *testing.T) {
+	srvAddr := startMockDNSServer(t, map[string][4]byte{
+		"direct.example.test": {198, 51, 100, 42},
+	})
+
+	var fallbackCalls atomic.Int32
+	resolver := newDirectResolverWithFallback([]string{srvAddr}, func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		fallbackCalls.Add(1)
+		if host == "internal.corp" {
+			return []netip.Addr{netip.MustParseAddr("10.20.30.40")}, nil
+		}
+		return nil, errors.New("not found")
+	})
+
+	// 1. Direct DNS server answers without calling fallback.
+	addrs, err := resolver(context.Background(), "ip", "direct.example.test")
+	if err != nil {
+		t.Fatalf("direct lookup failed: %v", err)
+	}
+	if len(addrs) != 1 || addrs[0] != netip.MustParseAddr("198.51.100.42") {
+		t.Fatalf("direct addrs = %v, want [198.51.100.42]", addrs)
+	}
+	if fallbackCalls.Load() != 0 {
+		t.Errorf("fallbackCalls = %d, want 0 for direct hit", fallbackCalls.Load())
+	}
+
+	// 2. NXDOMAIN from direct server falls back for internal/etc-hosts name.
+	addrs, err = resolver(context.Background(), "ip", "internal.corp")
+	if err != nil {
+		t.Fatalf("fallback lookup failed: %v", err)
+	}
+	if len(addrs) != 1 || addrs[0] != netip.MustParseAddr("10.20.30.40") {
+		t.Fatalf("fallback addrs = %v, want [10.20.30.40]", addrs)
+	}
+	if fallbackCalls.Load() != 1 {
+		t.Errorf("fallbackCalls = %d, want 1", fallbackCalls.Load())
+	}
+
+	// 3. Real NewDirectResolver resolves direct hit AND falls back to net.DefaultResolver for localhost.
+	pubResolver := NewDirectResolver([]string{srvAddr})
+	addrs, err = pubResolver(context.Background(), "ip", "direct.example.test")
+	if err != nil || len(addrs) != 1 || addrs[0] != netip.MustParseAddr("198.51.100.42") {
+		t.Fatalf("NewDirectResolver direct = (%v, %v), want [198.51.100.42]", addrs, err)
+	}
+	localAddrs, err := pubResolver(context.Background(), "ip", "localhost")
+	if err != nil || len(localAddrs) == 0 {
+		t.Fatalf("NewDirectResolver localhost fallback = (%v, %v), want loopback", localAddrs, err)
+	}
+
+	// 4. Runner with nil Resolver and explicit DNSServers uses NewDirectResolver automatically.
+	var dialedAddr string
+	res := NewRunner(Config{
+		Concurrency:      2,
+		ProbeTimeout:     time.Second,
+		TargetTimeout:    2 * time.Second,
+		MaxProbesPerHost: 2,
+		DNSServers:       []string{srvAddr},
+		Dialer: func(_ context.Context, _, addr string) (net.Conn, error) {
+			dialedAddr = addr
+			return &mockConn{remoteAddr: &net.TCPAddr{IP: net.ParseIP("198.51.100.42"), Port: 443}}, nil
+		},
+	}, map[model.Protocol]model.Prober{
+		model.ProtocolTLS: stubProber{fn: func(ctx context.Context, dial model.DialFunc, _ model.Target, out *model.EndpointResult) {
+			c, err := dial(ctx)
+			if err != nil {
+				out.Error = &model.EndpointError{Code: "dial_error", Stage: "tls_handshake", Message: err.Error()}
+				return
+			}
+			_ = c.Close()
+			out.TLS = &model.TLSResult{NegotiatedVersion: "TLS 1.3"}
+		}},
+	}).Run(context.Background(), []model.Target{
+		{Host: "direct.example.test", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+	})
+	if res[0].Error != nil || res[0].ResolvedIP != "198.51.100.42" || dialedAddr != "direct.example.test:443" {
+		t.Fatalf("unexpected Runner result with DNSServers: res=%+v dialedAddr=%q", res[0], dialedAddr)
+	}
+
+	// 5. Verify direct resolver threshold selection logic (>8 unique hosts switches to direct resolver).
+	r := NewRunner(Config{}, nil)
+	if r.shouldUseDirectResolver(8) {
+		t.Errorf("shouldUseDirectResolver(8) = true, want false")
+	}
+	if !r.shouldUseDirectResolver(9) {
+		t.Errorf("shouldUseDirectResolver(9) = false, want true")
 	}
 }

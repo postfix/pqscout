@@ -20,13 +20,26 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/postfix/pqscout/internal/cloudip"
+	"github.com/postfix/pqscout/internal/discover"
 	"github.com/postfix/pqscout/internal/model"
+	"github.com/postfix/pqscout/internal/policy"
+	"github.com/postfix/pqscout/internal/portscan"
 )
+
+func init() {
+	// Keep all unit tests 100% offline and fast.
+	loadCloudFeedsFunc = func(context.Context, *cloudip.Detector) {}
+	cloudDetectPTR = false
+	cloudDetectCNAME = false
+	cloudDetectHTTP = false
+}
 
 func TestVersionFlag(t *testing.T) {
 	orig := version
@@ -58,6 +71,7 @@ func TestParseFlagsAllCombinations(t *testing.T) {
 			"--format", "json",
 			"--json-out", "out.json",
 			"--md-out=out.md",
+			"--html-out=out.html",
 			"ssh://b.example.com:22",
 			"--concurrency", "64",
 			"--per-host-delay=10ms",
@@ -65,6 +79,14 @@ func TestParseFlagsAllCombinations(t *testing.T) {
 			"--target-timeout", "30s",
 			"--max-probes-per-host=80",
 			"--fail-on-warn",
+			"--domain", "example.com,corp.example.org",
+			"--ports=443,8443",
+			"--portscanner", "naabu",
+			"--portscan-rate", "250",
+			"--include-quic",
+			"--dns-servers", "1.1.1.1:53,8.8.8.8:53",
+			"--no-cloud-detect",
+			"--no-http-probe",
 			"--version",
 		}
 		opts, pos, code, done := parseFlags(args, &stderr)
@@ -84,12 +106,21 @@ func TestParseFlagsAllCombinations(t *testing.T) {
 			opts.format != "json" ||
 			opts.jsonOut != "out.json" ||
 			opts.mdOut != "out.md" ||
+			opts.htmlOut != "out.html" ||
 			opts.concurrency != 64 ||
 			opts.perHostDelay != 10*time.Millisecond ||
 			opts.timeout != 3*time.Second ||
 			opts.targetTimeout != 30*time.Second ||
 			opts.maxProbesPerHost != 80 ||
 			!opts.failOnWarn ||
+			opts.domains != "example.com,corp.example.org" ||
+			opts.ports != "443,8443" ||
+			opts.portScanner != "naabu" ||
+			opts.portScanRate != 250 ||
+			!opts.includeQUIC ||
+			opts.dnsServers != "1.1.1.1:53,8.8.8.8:53" ||
+			!opts.noCloudDetect ||
+			!opts.noHTTPProbe ||
 			!opts.showVersion {
 			t.Fatalf("unexpected parsed options: %+v", opts)
 		}
@@ -184,6 +215,12 @@ func TestUsageAndConfigErrors(t *testing.T) {
 		{name: "non_cert_ca_bundle_pem", args: []string{"--ca-bundle", nonCertPEM, "127.0.0.1:443"}},
 		{name: "oversized_ca_bundle", args: []string{"--ca-bundle", oversizedPEM, "127.0.0.1:443"}},
 		{name: "valid_ca_but_bad_target", args: []string{"--ca-bundle", validCAFile, "*.example.com"}},
+		{name: "invalid_portscanner", args: []string{"--portscanner", "nmap", "--domain", "example.com"}},
+		{name: "negative_portscan_rate", args: []string{"--portscan-rate", "-1", "--domain", "example.com"}},
+		{name: "invalid_ports", args: []string{"--ports", "99999", "--domain", "example.com"}},
+		{name: "empty_domain_list", args: []string{"--domain", " , "}},
+		{name: "empty_dns_servers_list", args: []string{"--dns-servers", " , ", "127.0.0.1:443"}},
+		{name: "invalid_dns_server_port", args: []string{"--dns-servers", "1.1.1.1:notaport", "127.0.0.1:443"}},
 	}
 
 	for _, tc := range cases {
@@ -452,7 +489,7 @@ func TestUnwritableOutputFilesExit3(t *testing.T) {
 	target := fmt.Sprintf("tls://127.0.0.1:%d?sni=pqc.example.test", port)
 	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
 
-	for _, flagName := range []string{"--json-out", "--md-out"} {
+	for _, flagName := range []string{"--json-out", "--md-out", "--html-out"} {
 		t.Run(flagName, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			code := run(context.Background(), []string{
@@ -689,12 +726,14 @@ func TestE2EErrorPrecedenceAndCancellation(t *testing.T) {
 		dir := t.TempDir()
 		jsonOut := filepath.Join(dir, "partial.json")
 		mdOut := filepath.Join(dir, "partial.md")
+		htmlOut := filepath.Join(dir, "partial.html")
 		var stdout, stderr bytes.Buffer
 		code := run(ctx, []string{
 			"--per-host-delay", "0s",
 			"--timeout", "5s",
 			"--json-out", jsonOut,
 			"--md-out", mdOut,
+			"--html-out", htmlOut,
 			fmt.Sprintf("tls://127.0.0.1:%d", port),
 		}, &stdout, &stderr)
 		if code != 2 {
@@ -705,6 +744,9 @@ func TestE2EErrorPrecedenceAndCancellation(t *testing.T) {
 		}
 		if _, err := os.Stat(mdOut); !os.IsNotExist(err) {
 			t.Fatalf("expected %s not to be written on cancellation, stat err=%v", mdOut, err)
+		}
+		if _, err := os.Stat(htmlOut); !os.IsNotExist(err) {
+			t.Fatalf("expected %s not to be written on cancellation, stat err=%v", htmlOut, err)
 		}
 	})
 }
@@ -1050,5 +1092,255 @@ func TestE2EIKEv2AndNATTPQCGateways(t *testing.T) {
 	}
 	if rep.Endpoints[1].IKE == nil || !rep.Endpoints[1].IKE.NATTraversal || !rep.Endpoints[1].IKE.IKEv2Supported {
 		t.Fatalf("unexpected IKE-NATT endpoint 1: %+v", rep.Endpoints[1].IKE)
+	}
+}
+
+func TestBuildReport_CAIssuerAndCloudProviderAggregation(t *testing.T) {
+	pol, err := policy.Load("nist", "")
+	if err != nil {
+		t.Fatalf("policy.Load: %v", err)
+	}
+	endpoints := []model.EndpointResult{
+		{
+			Target:        model.Target{Host: "a.example.com", Port: 443, Protocol: model.ProtocolTLS, SNI: "a.example.com", Source: "cli"},
+			CloudProvider: "Cloudflare",
+			Server:        "cloudflare",
+			TLS: &model.TLSResult{
+				CertChain: []model.CertInfo{{Issuer: "CN=R11,O=Let's Encrypt,C=US"}},
+			},
+		},
+		{
+			Target:        model.Target{Host: "b.example.com", Port: 443, Protocol: model.ProtocolTLS, SNI: "b.example.com", Source: "cli"},
+			CloudProvider: "Cloudflare",
+			Server:        "nginx/1.24.0",
+			TLS: &model.TLSResult{
+				CAIssuer:  "DigiCert",
+				CertChain: []model.CertInfo{{Issuer: "CN=R11,O=Let's Encrypt,C=US"}},
+			},
+		},
+		{
+			Target:        model.Target{Host: "c.example.com", Port: 443, Protocol: model.ProtocolTLS, SNI: "c.example.com", Source: "cli"},
+			CloudProvider: "AWS (CloudFront)",
+			TLS: &model.TLSResult{
+				CertChain: []model.CertInfo{{Issuer: "CN=Internal,O=Acme PKI", SelfSigned: true}},
+			},
+		},
+		{
+			Target: model.Target{Host: "d.example.com", Port: 22, Protocol: model.ProtocolSSH, Source: "cli"},
+			SSH:    &model.SSHResult{Banner: "SSH-2.0-OpenSSH_9.6"},
+		},
+	}
+
+	rep := buildReport(time.Now().UTC(), 0, len(endpoints), pol, endpoints)
+	if rep.Endpoints[0].TLS.CAIssuer != "Let's Encrypt" {
+		t.Errorf("endpoints[0].TLS.CAIssuer = %q, want Let's Encrypt", rep.Endpoints[0].TLS.CAIssuer)
+	}
+	if rep.Endpoints[1].TLS.CAIssuer != "DigiCert" {
+		t.Errorf("endpoints[1].TLS.CAIssuer = %q, want DigiCert (preserved)", rep.Endpoints[1].TLS.CAIssuer)
+	}
+	if rep.Endpoints[2].TLS.CAIssuer != "Self-Signed" {
+		t.Errorf("endpoints[2].TLS.CAIssuer = %q, want Self-Signed", rep.Endpoints[2].TLS.CAIssuer)
+	}
+
+	wantCAs := map[string]int{
+		"Let's Encrypt": 1,
+		"DigiCert":      1,
+		"Self-Signed":   1,
+	}
+	if !reflect.DeepEqual(rep.Summary.CAIssuers, wantCAs) {
+		t.Errorf("Summary.CAIssuers = %v, want %v", rep.Summary.CAIssuers, wantCAs)
+	}
+	wantProvs := map[string]int{
+		"Cloudflare":       2,
+		"AWS (CloudFront)": 1,
+	}
+	if !reflect.DeepEqual(rep.Summary.CloudProviders, wantProvs) {
+		t.Errorf("Summary.CloudProviders = %v, want %v", rep.Summary.CloudProviders, wantProvs)
+	}
+	wantServers := map[string]int{
+		"cloudflare":          1,
+		"nginx/1.24.0":        1,
+		"SSH-2.0-OpenSSH_9.6": 1,
+	}
+	if !reflect.DeepEqual(rep.Summary.Servers, wantServers) {
+		t.Errorf("Summary.Servers = %v, want %v", rep.Summary.Servers, wantServers)
+	}
+}
+
+func TestE2EDomainDiscoveryMergeAndCloudDetection(t *testing.T) {
+	now := time.Now().UTC()
+	pki := generateTestPKI(t, "edge.cloudfront.net", now.Add(-time.Hour), now.Add(365*24*time.Hour))
+	port := startLoopbackTLS(t, &tls.Config{
+		Certificates:     []tls.Certificate{pki.leafCert},
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+	})
+
+	dir := t.TempDir()
+	caFile := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(caFile, pki.rootPEM, 0o600); err != nil {
+		t.Fatalf("write ca.pem: %v", err)
+	}
+
+	origDiscover := discoverFunc
+	t.Cleanup(func() { discoverFunc = origDiscover })
+
+	var gotOpts discover.Options
+	discoverFunc = func(_ context.Context, opts discover.Options) ([]model.Target, discover.Stats, error) {
+		gotOpts = opts
+		return []model.Target{
+			{Host: "127.0.0.1", Port: port, Protocol: model.ProtocolTLS, SNI: "edge.cloudfront.net", Source: "discover"},
+			{Host: "127.0.0.1", Port: port, Protocol: model.ProtocolTLS, SNI: "edge.cloudfront.net", Source: "discover"},
+		}, discover.Stats{SubdomainsFound: 1, LiveHosts: 1, UniquePublicIPs: 1, OpenEndpoints: 2}, nil
+	}
+
+	// 1. Run with --domain alone (plus duplicate positional target) -> deduplicated to 1 endpoint, cloud detected.
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{
+		"--domain", "cloudfront.net",
+		"--ports", fmt.Sprintf("%d,8443", port),
+		"--portscanner", "builtin",
+		"--portscan-rate", "300",
+		"--include-quic",
+		"--ca-bundle", caFile,
+		"--per-host-delay", "0s",
+		"--format", "json",
+		fmt.Sprintf("tls://127.0.0.1:%d?sni=edge.cloudfront.net", port),
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("domain discovery exit code = %d, want 0; stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+
+	if !reflect.DeepEqual(gotOpts.Domains, []string{"cloudfront.net"}) {
+		t.Errorf("discover Domains = %v, want [cloudfront.net]", gotOpts.Domains)
+	}
+	wantPorts, _ := portscan.ParsePorts(fmt.Sprintf("%d,8443", port))
+	if !reflect.DeepEqual(gotOpts.Ports, wantPorts) {
+		t.Errorf("discover Ports = %v, want %v", gotOpts.Ports, wantPorts)
+	}
+	if !gotOpts.IncludeQUIC || gotOpts.PortScanner != "builtin" || gotOpts.PortScanRate != 300 {
+		t.Errorf("unexpected discover options: %+v", gotOpts)
+	}
+
+	var rep model.ScanReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("json unmarshal: %v", err)
+	}
+	if rep.Summary.Total != 1 || rep.Metadata.TargetsTotal != 1 {
+		t.Fatalf("expected deduplicated total=1, got summary=%+v metadata=%+v", rep.Summary, rep.Metadata)
+	}
+	if rep.Endpoints[0].CloudProvider != "AWS (CloudFront)" {
+		t.Errorf("CloudProvider = %q, want AWS (CloudFront)", rep.Endpoints[0].CloudProvider)
+	}
+	if rep.Endpoints[0].TLS == nil || rep.Endpoints[0].TLS.CAIssuer != "Test Root CA" {
+		t.Errorf("TLS.CAIssuer = %+v, want Test Root CA", rep.Endpoints[0].TLS)
+	}
+	if rep.Summary.CloudProviders["AWS (CloudFront)"] != 1 {
+		t.Errorf("Summary.CloudProviders = %v, want AWS (CloudFront): 1", rep.Summary.CloudProviders)
+	}
+	if rep.Summary.CAIssuers["Test Root CA"] != 1 {
+		t.Errorf("Summary.CAIssuers = %v, want Test Root CA: 1", rep.Summary.CAIssuers)
+	}
+
+	// 2. --no-cloud-detect disables cloud attribution, and --domain alone works with 0 positional args.
+	stdout.Reset()
+	stderr.Reset()
+	code = run(context.Background(), []string{
+		"--domain", "cloudfront.net",
+		"--no-cloud-detect",
+		"--ca-bundle", caFile,
+		"--per-host-delay", "0s",
+		"--format", "json",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("--no-cloud-detect exit code = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	var repNoCloud model.ScanReport
+	if err := json.Unmarshal(stdout.Bytes(), &repNoCloud); err != nil {
+		t.Fatalf("json unmarshal no-cloud: %v", err)
+	}
+	if repNoCloud.Endpoints[0].CloudProvider != "" || len(repNoCloud.Summary.CloudProviders) != 0 {
+		t.Errorf("expected no cloud provider with --no-cloud-detect, got ep=%q summary=%v",
+			repNoCloud.Endpoints[0].CloudProvider, repNoCloud.Summary.CloudProviders)
+	}
+
+	// 3. Discovery finding zero open endpoints exits 0 with empty report.
+	discoverFunc = func(_ context.Context, _ discover.Options) ([]model.Target, discover.Stats, error) {
+		return nil, discover.Stats{SubdomainsFound: 1}, nil
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = run(context.Background(), []string{"--domain", "empty.example.com", "--format", "json"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("empty discovery exit code = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	var emptyRep model.ScanReport
+	if err := json.Unmarshal(stdout.Bytes(), &emptyRep); err != nil {
+		t.Fatalf("json unmarshal empty: %v", err)
+	}
+	if emptyRep.Summary.Total != 0 {
+		t.Errorf("empty discovery Total = %d, want 0", emptyRep.Summary.Total)
+	}
+}
+
+func TestE2EHTMLOutputAndFormatHTML(t *testing.T) {
+	now := time.Now().UTC()
+	pki := generateTestPKI(t, "html.example.test", now.Add(-time.Hour), now.Add(365*24*time.Hour))
+	port := startLoopbackTLS(t, &tls.Config{
+		Certificates:     []tls.Certificate{pki.leafCert},
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519},
+	})
+
+	dir := t.TempDir()
+	caFile := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(caFile, pki.rootPEM, 0o600); err != nil {
+		t.Fatalf("write ca.pem: %v", err)
+	}
+	htmlOut := filepath.Join(dir, "report.html")
+	target := fmt.Sprintf("tls://127.0.0.1:%d?sni=html.example.test", port)
+
+	// 1. --html-out file write alongside table stdout
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{
+		"--ca-bundle", caFile,
+		"--per-host-delay", "0s",
+		"--format", "table",
+		"--html-out", htmlOut,
+		target,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("--html-out exit code = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	htmlBytes, err := os.ReadFile(htmlOut)
+	if err != nil {
+		t.Fatalf("read htmlOut: %v", err)
+	}
+	htmlStr := string(htmlBytes)
+	for _, want := range []string{"<!DOCTYPE html>", "PQC Perimeter Assessment Report", "html.example.test", "X25519MLKEM768"} {
+		if !strings.Contains(htmlStr, want) {
+			t.Fatalf("--html-out content missing %q", want)
+		}
+	}
+
+	// 2. --format html on stdout
+	stdout.Reset()
+	stderr.Reset()
+	code = run(context.Background(), []string{
+		"--ca-bundle", caFile,
+		"--per-host-delay", "0s",
+		"--format", "html",
+		target,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("--format html exit code = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	stdoutHTML := stdout.String()
+	for _, want := range []string{"<!DOCTYPE html>", "PQC Perimeter Assessment Report", "html.example.test", "X25519MLKEM768"} {
+		if !strings.Contains(stdoutHTML, want) {
+			t.Fatalf("--format html stdout missing %q", want)
+		}
 	}
 }

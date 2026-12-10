@@ -6,6 +6,7 @@ import (
 	"io"
 	"maps"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -17,8 +18,44 @@ import (
 type endpointRow struct {
 	Endpoint    string
 	Protocol    string
+	Provider    string
+	Server      string
+	CAIssuer    string
 	Risk        string
 	RiskSummary string
+}
+
+type countEntry struct {
+	Name  string
+	Count int
+}
+
+func sortedCounts(m map[string]int) []countEntry {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]countEntry, 0, len(m))
+	for k, v := range m {
+		if k == "" || v <= 0 {
+			continue
+		}
+		out = append(out, countEntry{Name: k, Count: v})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func formatInlineCounts(entries []countEntry) string {
+	parts := make([]string, len(entries))
+	for i, e := range entries {
+		parts[i] = fmt.Sprintf("%s (%d)", e.Name, e.Count)
+	}
+	return strings.Join(parts, ", ")
 }
 
 func WriteJSON(w io.Writer, report model.ScanReport) error {
@@ -62,7 +99,7 @@ func WriteTable(w io.Writer, report model.ScanReport) error {
 		report.Metadata.PolicyName, report.Metadata.PolicyBase, report.Metadata.ToolVersion, scanned, report.Metadata.DurationMS); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(w, "Summary: Total=%d Errored=%d Truncated=%d | Risk: critical=%d high=%d medium=%d low=%d unknown=%d\n\n",
+	if _, err := fmt.Fprintf(w, "Summary: Total=%d Errored=%d Truncated=%d | Risk: critical=%d high=%d medium=%d low=%d unknown=%d\n",
 		summary.Total, summary.Errored, summary.Truncated,
 		summary.Risk[model.RiskCritical],
 		summary.Risk[model.RiskHigh],
@@ -72,19 +109,40 @@ func WriteTable(w io.Writer, report model.ScanReport) error {
 	); err != nil {
 		return err
 	}
-
-	tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
-	if _, err := fmt.Fprintln(tw, "Endpoint\tProtocol\tRisk\tRisk Summary"); err != nil {
+	if cas := sortedCounts(summary.CAIssuers); len(cas) > 0 {
+		if _, err := fmt.Fprintf(w, "CA Issuers: %s\n", formatInlineCounts(cas)); err != nil {
+			return err
+		}
+	}
+	if provs := sortedCounts(summary.CloudProviders); len(provs) > 0 {
+		if _, err := fmt.Fprintf(w, "Cloud / CDN: %s\n", formatInlineCounts(provs)); err != nil {
+			return err
+		}
+	}
+	if srvs := sortedCounts(summary.Servers); len(srvs) > 0 {
+		if _, err := fmt.Fprintf(w, "Servers: %s\n", formatInlineCounts(srvs)); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintln(w); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintln(tw, "--------\t--------\t----\t------------"); err != nil {
+
+	tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "Endpoint\tProtocol\tProvider\tServer\tCA Issuer\tRisk\tRisk Summary"); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(tw, "--------\t--------\t--------\t------\t---------\t----\t------------"); err != nil {
 		return err
 	}
 	for _, ep := range report.Endpoints {
 		row := projectEndpointRow(ep)
-		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			sanitizeCell(row.Endpoint, false),
 			sanitizeCell(row.Protocol, false),
+			sanitizeCell(row.Provider, false),
+			sanitizeCell(row.Server, false),
+			sanitizeCell(row.CAIssuer, false),
 			sanitizeCell(row.Risk, false),
 			sanitizeCell(row.RiskSummary, false),
 		); err != nil {
@@ -121,14 +179,44 @@ func WriteMarkdown(w io.Writer, report model.ScanReport) error {
 		summary.Risk[model.RiskUnknown],
 	)
 
+	if cas := sortedCounts(summary.CAIssuers); len(cas) > 0 {
+		b.WriteString("\n## CA Issuers\n\n")
+		b.WriteString("| CA Issuer | Endpoints |\n")
+		b.WriteString("| --- | ---: |\n")
+		for _, c := range cas {
+			fmt.Fprintf(&b, "| %s | %d |\n", sanitizeCell(c.Name, true), c.Count)
+		}
+	}
+
+	if provs := sortedCounts(summary.CloudProviders); len(provs) > 0 {
+		b.WriteString("\n## Cloud / CDN Providers\n\n")
+		b.WriteString("| Provider | Endpoints |\n")
+		b.WriteString("| --- | ---: |\n")
+		for _, p := range provs {
+			fmt.Fprintf(&b, "| %s | %d |\n", sanitizeCell(p.Name, true), p.Count)
+		}
+	}
+
+	if srvs := sortedCounts(summary.Servers); len(srvs) > 0 {
+		b.WriteString("\n## Servers\n\n")
+		b.WriteString("| Server | Endpoints |\n")
+		b.WriteString("| --- | ---: |\n")
+		for _, s := range srvs {
+			fmt.Fprintf(&b, "| %s | %d |\n", sanitizeCell(s.Name, true), s.Count)
+		}
+	}
+
 	b.WriteString("\n## Endpoints\n\n")
-	b.WriteString("| Endpoint | Protocol | Risk | Risk Summary |\n")
-	b.WriteString("| --- | --- | --- | --- |\n")
+	b.WriteString("| Endpoint | Protocol | Provider | Server | CA Issuer | Risk | Risk Summary |\n")
+	b.WriteString("| --- | --- | --- | --- | --- | --- | --- |\n")
 	for _, ep := range report.Endpoints {
 		row := projectEndpointRow(ep)
-		fmt.Fprintf(&b, "| %s | %s | %s | %s |\n",
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %s | %s | %s |\n",
 			sanitizeCell(row.Endpoint, true),
 			sanitizeCell(row.Protocol, true),
+			sanitizeCell(row.Provider, true),
+			sanitizeCell(row.Server, true),
+			sanitizeCell(row.CAIssuer, true),
 			sanitizeCell(row.Risk, true),
 			sanitizeCell(row.RiskSummary, true),
 		)
@@ -154,9 +242,30 @@ func projectEndpointRow(ep model.EndpointResult) endpointRow {
 		endpoint = fmt.Sprintf("%s (%s)", endpoint, ep.Target.SNI)
 	}
 
+	provider := strings.TrimSpace(ep.CloudProvider)
+	if provider == "" {
+		provider = "-"
+	}
+
+	server := strings.TrimSpace(ep.Server)
+	if server == "" {
+		server = "-"
+	}
+
+	caIssuer := ""
+	if ep.TLS != nil {
+		caIssuer = strings.TrimSpace(ep.TLS.CAIssuer)
+	}
+	if caIssuer == "" {
+		caIssuer = "-"
+	}
+
 	return endpointRow{
 		Endpoint:    endpoint,
 		Protocol:    string(ep.Target.Protocol),
+		Provider:    provider,
+		Server:      server,
+		CAIssuer:    caIssuer,
 		Risk:        formatRiskBadge(ep),
 		RiskSummary: formatRiskSummary(ep),
 	}
