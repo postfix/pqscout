@@ -1,14 +1,14 @@
-# Post-Quantum Cryptography (PQC) Perimeter Assessment CLI
+# Post-Quantum Cryptography (PQC) Perimeter Assessment CLI (`pqscout`)
 
 *   **Author:** OKF Workspace
-*   **Status:** Proposed
-*   **Date:** 2026-12-09
+*   **Status:** Implemented (`v0.2.0`)
+*   **Date:** 2026-12-10
 
 ---
 
 ## Overview
 
-This document specifies a single-binary Go 1.26 command-line tool (`pqc-scan`) that inventories and grades the post-quantum cryptography (PQC) readiness of a company's network perimeter across TLS, SSH, and TCP STARTTLS endpoints. Given an explicit list of endpoints, the tool probes accepted protocol versions, cipher suites and key-exchange groups from its curated IANA catalog within configured probe budgets, X.509 certificate chains, and SSH host keys. It then grades each endpoint independently for harvest-now-decrypt-later (HNDL) key-exchange exposure, authentication and lifetime readiness, and classical cryptographic hygiene.
+This document specifies a single-binary Go 1.26 command-line tool (`pqscout`, module `github.com/postfix/pqscout`) that inventories and grades the post-quantum cryptography (PQC) readiness of a company's network perimeter across TLS / SSL-VPN, QUIC / HTTP/3, DTLS VPN, OpenVPN (UDP/TCP), TCP STARTTLS, SSH, and IPsec IKEv2 / IKEv1 endpoints. Given an explicit list of endpoints, the tool probes accepted protocol versions, cipher suites and key-exchange groups from its curated IANA catalog within configured probe budgets, X.509 certificate chains, SSH host keys, and IPsec IKEv2/IKEv1 proposals. It then grades each endpoint independently for harvest-now-decrypt-later (HNDL) key-exchange exposure, authentication and lifetime readiness, and classical cryptographic hygiene, and computes a `0–100` risk score with a 1–2 sentence plain-English risk summary.
 
 ## The Problem
 
@@ -35,7 +35,7 @@ The proposed tool addresses these gaps by enumerating cryptographic capabilities
 ## Non-Goals
 
 *   **NG1 — Active network or subdomain discovery:** The tool will not perform CIDR port scanning, DNS brute-forcing, or Certificate Transparency scraping. Perimeter discovery remains the responsibility of dedicated asset-discovery tools whose output can be supplied via target files or `nmap` XML.
-*   **NG2 — UDP protocols in v1:** QUIC (HTTP/3) and DTLS (VPN gateways) are excluded from v1 and deferred to a future release.
+*   **NG2 — WireGuard network probing:** WireGuard (`Noise_IKpsk2`) silently drops all UDP packets lacking a pre-shared peer static public key and performs no algorithm negotiation (hardcoded Curve25519 + ChaCha20-Poly1305 + BLAKE2s with optional static 256-bit `PresharedKey` or out-of-band Rosenpass). WireGuard PQC readiness is therefore excluded from unauthenticated network probing. *(Note: UDP QUIC/HTTP3, DTLS 1.3/1.2/1.0, OpenVPN UDP/TCP, and IPsec IKEv2/IKEv1 were originally deferred from v1 and have now been implemented in `v0.2.0`; see `v0.2.0 Extensions` below.)*
 *   **NG3 — Additional export formats in v1:** CycloneDX 1.6 Cryptography Bill of Materials (CBOM), CSV, and standalone HTML report generation are excluded from v1.
 *   **NG4 — Authentication or vulnerability exploitation:** The tool never authenticates to SSH or application services, never brute-forces credentials, and does not perform active exploit checks (such as Bleichenbacher or Heartbleed attacks).
 *   **NG5 — Continuous daemon or web UI:** The tool runs as a one-shot CLI invocation suitable for manual audits and scheduled CI jobs; it provides no persistent database, scheduler, or web server.
@@ -45,14 +45,14 @@ The proposed tool addresses these gaps by enumerating cryptographic capabilities
 ### CUJ 1: Full perimeter audit from an explicit target file
 
 *   **Given:** A security engineer has a target file listing external HTTPS, TCP STARTTLS services (SMTP, IMAP, POP3, LDAP, FTP), LDAPS, and SSH endpoints (including virtual hosts sharing an IP via explicit SNI) and runs the CLI under the default `nist` policy profile.
-*   **When:** The engineer runs `pqc-scan` with `--targets`, `--json-out`, `--md-out`, and a configured per-IP rate limit.
-*   **Then:** The tool probes each endpoint within configured concurrency and per-IP rate limits. It writes a native JSON report containing accepted TLS versions, cipher suites, TLS 1.3 classical/PQC KEX groups, presented certificate chains (algorithms, lifetimes, independent trust/expiry flags), SSH `KEXINIT` lists, and SSH host keys. It prints summary counts per dimension plus a per-endpoint Markdown/table view showing each endpoint's split grades (`kex_hndl`, `auth_lifetime`, `classical_hygiene`) and exits `0` if all endpoints pass or `1` if any fail policy.
+*   **When:** The engineer runs `pqscout` with `--targets`, `--json-out`, `--md-out`, and a configured per-IP rate limit.
+*   **Then:** The tool probes each endpoint within configured concurrency and per-IP rate limits. It writes a native JSON report containing accepted TLS/QUIC/DTLS/OpenVPN versions, cipher suites, classical/PQC KEX groups, presented certificate chains (algorithms, lifetimes, independent trust/expiry flags), SSH `KEXINIT` lists and host keys, and IPsec IKEv2/IKEv1 proposals. It prints risk summary counts plus a concise per-endpoint Markdown/table view (`Endpoint | Protocol | Risk | Risk Summary`) showing a `0–100` risk score and 1–2 sentence risk summary, while writing full cryptographic details to JSON, and exits `0` if all endpoints pass or `1` if any fail policy.
 
 ### CUJ 2: Importing existing `nmap` discovery results under a stricter policy
 
-*   **Given:** An infrastructure team already ran `nmap -sV -oX perimeter.xml` and wants to evaluate perimeter readiness against NSA CNSA 2.0 thresholds (`cnsa2` profile) or an internal custom policy file with organizational deprecation dates.
-*   **When:** The team invokes `pqc-scan --nmap-xml perimeter.xml --policy cnsa2` (or `--policy-file custom.yaml`).
-*   **Then:** The CLI extracts open TCP TLS, STARTTLS, and SSH endpoints (retaining valid user-supplied hostnames for SNI where present), skips non-applicable services without failing the run, evaluates every probed endpoint against the selected policy thresholds (such as AES-256 and ML-KEM-1024 for CNSA 2.0), and reports exact rule-violation reasons for each failing endpoint.
+*   **Given:** An infrastructure team already ran `nmap -sS -sU -sV -oX perimeter.xml` and wants to evaluate perimeter readiness against NSA CNSA 2.0 thresholds (`cnsa2` profile) or an internal custom policy file with organizational deprecation dates.
+*   **When:** The team invokes `pqscout --nmap-xml perimeter.xml --policy cnsa2` (or `--policy-file custom.yaml`).
+*   **Then:** The CLI extracts open TCP TLS, STARTTLS, SSH, and OpenVPN endpoints plus open UDP IKE (`500`/`4500`), OpenVPN (`1194`), QUIC, and DTLS endpoints (retaining valid user-supplied hostnames for SNI where present), skips non-applicable services without failing the run, evaluates every probed endpoint against the selected policy thresholds (such as AES-256 and ML-KEM-1024 for CNSA 2.0), and reports exact rule-violation reasons and risk summaries.
 
 ### CUJ 3: Auditing misconfigured, legacy, or expired perimeter endpoints
 
@@ -62,7 +62,7 @@ The proposed tool addresses these gaps by enumerating cryptographic capabilities
 
 ## Technical Plan (Architecture)
 
-The tool is a single compiled Go 1.26 binary (`pqc-scan`) built on Go's standard library plus one maintained, pure-Go, zero-transitive-dependency module (`go.yaml.in/yaml/v3`) for custom YAML/JSON policy overrides. It invokes no external binaries (`openssl`, `ssh-keyscan`, `nmap`) at runtime.
+The tool is a single compiled Go 1.26 binary (`pqscout`, module `github.com/postfix/pqscout`) built on Go's standard library plus one maintained, pure-Go, zero-transitive-dependency module (`go.yaml.in/yaml/v3`) for custom YAML/JSON policy overrides. It invokes no external binaries (`openssl`, `ssh-keyscan`, `nmap`, `ike-scan`) at runtime.
 
 **Go 1.26 toolchain baseline (target runtime):** Per the Go 1.26 standard library documentation (linked in `Additional Resources`), `crypto/tls` natively supports `X25519MLKEM768`, `SecP256r1MLKEM768`, and `SecP384r1MLKEM1024`, and `crypto/mlkem` implements FIPS 203 ML-KEM-768 and ML-KEM-1024. `crypto/x509.ParseCertificate` parses certificates containing unrecognized signature or public-key OIDs (including ML-DSA, SLH-DSA, and Ed448) without returning an error, while `crypto/tls` advertises only classical `signature_algorithms` in `ClientHello` and rejects nil leaf public keys during server-certificate verification.
 
@@ -148,7 +148,7 @@ The pipeline is decoupled into four stages (`Load -> Scan -> Evaluate -> Render`
 
 #### 3. TCP STARTTLS Upgrader (`internal/starttls`)
 
-*   Upgrades fresh TCP connections for `smtp`, `imap`, `pop3`, `ldap`, and `ftp` targets prior to TLS probing, enforcing bounded line/frame caps and per-probe deadlines. Uses an RFC 5321-compliant FQDN (`pqc-scan.local`, overridable via `--ehlo-host`) for SMTP `EHLO` so strict MTAs do not reject single-label hostnames with `501`.
+*   Upgrades fresh TCP connections for `smtp`, `imap`, `pop3`, `ldap`, and `ftp` targets prior to TLS probing, enforcing bounded line/frame caps and per-probe deadlines. Uses an RFC 5321-compliant FQDN (`pqscout.local`, overridable via `--ehlo-host`) for SMTP `EHLO` so strict MTAs do not reject single-label hostnames with `501`.
 *   Handles multi-line greetings and continuations (SMTP, FTP, IMAP) and parses LDAP `ExtendedResponse` using a bounded BER TLV decoder.
 *   Distinguishes permanent STARTTLS absence (server lacks `STARTTLS` capability or explicitly rejects upgrade -> sets `StartTLSUsed: true`, `StartTLSSupported: false`, and short-circuits TLS stages immediately) from transient throttling (`ErrTransientThrottle`: SMTP `421`/`454`, FTP `421`/`431`, or mid-exchange resets -> stops probing immediately, recording a `rate_limited` `EndpointResult.Error` if pre-observation or `probes_truncated: true` + `truncated_reason: "rate_limited"` if prior TLS observations already exist).
 
@@ -207,10 +207,10 @@ Evaluates each endpoint across three independent dimensions (`kex_hndl`, `auth_l
     *   TLS truncation prior to Stage 3 completion (`!CipherScanComplete`): `classical_hygiene: unknown` unless a confirmed `fail` was already observed.
 *   **Custom policy overrides (`--policy-file <path.yaml|path.json>`):** Parsed through a single YAML 1.2 decoder (`go.yaml.in/yaml/v3`, strict unknown-field rejection, covering both YAML and JSON) so omitted fields inherit the base profile (`base` defaults to `--policy`, taking precedence over `--policy` when set in the file; `name` defaults to `base`). Dates use `YYYY-MM-DD` evaluated at UTC end-of-day (`!NotAfter.UTC().Before(nextDay00UTC)`); list fields replace the base list when explicitly set; invalid keys or dates exit `3`. Every matrix rule maps 1:1 to orthogonal typed fields in Detailed Implementation Plan Item 4.
 
-#### 8. Output Schema, Renderers & Exit Codes (`internal/report` & `cmd/pqc-scan`)
+#### 8. Output Schema, Renderers & Exit Codes (`internal/report` & `cmd/pqscout`)
 
-*   **Canonical native JSON (`schema_version: "1.0"`):** Contains `scan_metadata`, `summary`, and `endpoints[]` (full Go struct contract defined in Detailed Implementation Plan Item 2).
-*   **Terminal & Markdown renderers:** Renders summary counts plus a per-endpoint table (`Endpoint`, `Protocol`, `KEX/HNDL`, `Auth/Lifetime`, `Classical Hygiene`, `Key/Cert Expiry`, `Top Findings`) to stdout (`--format table|markdown|json`, default `table`) and optional files (`--json-out`, `--md-out`). Stdout always renders `--format` even when file outputs are written.
+*   **Canonical native JSON (`schema_version: "1.0"`):** Contains `scan_metadata`, `summary` (including zero-initialized `risk` counts across `critical`/`high`/`medium`/`low`/`unknown` plus per-dimension status counts), and `endpoints[]` (including `grade.risk` `{score, level, summary}` and all raw TLS/QUIC/DTLS/OpenVPN/SSH/IKE observations).
+*   **Terminal & Markdown renderers:** Renders risk summary counts plus a concise 4-column per-endpoint view (`Endpoint`, `Protocol`, `Risk`, `Risk Summary` — e.g. `LOW (10/100)` + 1–2 plain-English sentences describing HNDL posture and immediate defects/next steps) to stdout (`--format table|markdown|json`, default `table`) and optional files (`--json-out`, `--md-out`). Stdout always renders `--format` even when file outputs are written. Flags may appear before, between, or after positional target arguments (stopping at `--`).
 *   **Deterministic CLI exit codes:**
     *   `0`: All targets completed without transport/truncation errors and every endpoint has `Overall == "pass"` (or `"warn"` when `--fail-on-warn` is not set).
     *   `1`: All targets completed without transport/truncation errors, and at least one endpoint has `Overall == "fail"`, `Overall == "unknown"`, or (`Overall == "warn"` with `--fail-on-warn`).
@@ -287,7 +287,7 @@ Implementation is organized into **4 incremental, buildable, testable phases**. 
 #### 1. `go.mod` and `go.sum` (Create)
 
 *   **Type / Scope:** Go module definition (Go 1.26).
-*   **Proposed Changes:** Initialize module `pqc-scan` targeting `go 1.26` with a single direct dependency on `go.yaml.in/yaml/v3 v3.0.4` for custom YAML/JSON policy files; all remaining packages use Go's standard library.
+*   **Proposed Changes:** Initialize module `github.com/postfix/pqscout` targeting `go 1.26` with a single direct dependency on `go.yaml.in/yaml/v3 v3.0.4` for custom YAML/JSON policy files; all remaining packages use Go's standard library.
 
 #### 2. `internal/model/types.go` (Create)
 
@@ -517,7 +517,7 @@ type GradeVerdict struct {
 
 *   **Type / Scope:** Bounded TCP STARTTLS protocol upgraders and loopback unit tests.
 *   **Proposed Changes:**
-    *   Export sentinels `ErrSTARTTLSUnsupported` and `ErrTransientThrottle`, and `Upgrade(ctx context.Context, conn net.Conn, proto model.Protocol, ehloHost string) error` (defaulting `ehloHost` to `"pqc-scan.local"` when empty) implementing Component 3.
+    *   Export sentinels `ErrSTARTTLSUnsupported` and `ErrTransientThrottle`, and `Upgrade(ctx context.Context, conn net.Conn, proto model.Protocol, ehloHost string) error` (defaulting `ehloHost` to `"pqscout.local"` when empty) implementing Component 3.
     *   Enforce `4 KiB` line cap, `64` banner-line cap, `64 KiB` LDAP BER cap, multi-line continuations (`220-`/`250-`, untagged IMAP `*`), and bounded BER TLV decoding for LDAP `[APPLICATION 24]` (tag `0x78`, request OID `1.3.6.1.4.1.1466.20037`).
     *   Tests run local `net.Listener` mocks for all five protocols covering multi-line greetings, FQDN `EHLO`, happy paths, missing STARTTLS, `421` throttling, oversized lines/banners, malformed LDAP BER replies, and deadline timeouts.
 
@@ -590,35 +590,47 @@ type GradeVerdict struct {
 *   **Type / Scope:** Native JSON, plain-table (`text/tabwriter`), and Markdown summary renderers and unit tests.
 *   **Proposed Changes:**
     *   Export `WriteJSON(w io.Writer, report model.ScanReport) error`, `WriteMarkdown(w io.Writer, report model.ScanReport) error`, and `WriteTable(w io.Writer, report model.ScanReport) error` (plain `text/tabwriter`, zero ANSI escapes, backed by one shared row-projection helper).
-    *   Format `Endpoint` as `host:port (sni)` when `SNI != "" && SNI != Host`, `Key/Cert Expiry` as `YYYY-MM-DD` (soonest-expiring non-root cert), `forever` (`Forever == true` OpenSSH cert), `N/A (raw key)` (non-cert SSH host key), or `N/A` (no cert captured), and errored endpoints with `ERROR` + error code/message in `Top Findings`.
-    *   Tests verify `schema_version: "1.0"` JSON round-trip (including zero-initialized `Summary` maps and single `EndpointResult.Warnings`), Markdown/table alignment, SNI display, expiry formats, and error rows.
+    *   Render `Endpoint | Protocol | Risk | Risk Summary` (`LOW|MEDIUM|HIGH|CRITICAL (N/100)` or `UNKNOWN` + 1–2 sentence `Grade.Risk.Summary`) while preserving full raw observations and zero-initialized `Summary` maps in `WriteJSON`.
+    *   Tests verify `schema_version: "1.0"` JSON round-trip (including zero-initialized `Summary.Risk` and status maps), Markdown/table alignment, SNI display, pipe escaping, and error/fallback rows.
 
-#### 13. `cmd/pqc-scan/main.go` and `cmd/pqc-scan/main_test.go` (Create)
+#### 13. `cmd/pqscout/main.go` and `cmd/pqscout/main_test.go` (Create)
 
-*   **Type / Scope:** CLI entrypoint, flag validation, `Load -> Scan -> Evaluate -> Render` orchestration, exit-code mapping, and end-to-end tests.
+*   **Type / Scope:** CLI entrypoint, interspersed flag parser & validation, `Load -> Scan -> Evaluate -> Render` orchestration, exit-code mapping, and end-to-end tests.
 *   **Proposed Changes:**
-    *   Expose and validate flags (`--concurrency <= 0`, `--max-probes-per-host <= 0`, `--timeout <= 0`, `--target-timeout <= 0`, `--per-host-delay < 0` exit `3`): `--targets`, `--nmap-xml`, `--policy` (`nist`), `--policy-file`, `--ca-bundle` (replaces system roots; exits `3` on unreadable/invalid/empty PEM), `--ehlo-host` (`pqc-scan.local`), `--format` (`table`; `table|markdown|json`), `--json-out`, `--md-out`, `--concurrency` (`16`), `--per-host-delay` (`25ms`), `--timeout` (`5s`), `--target-timeout` (`60s`), `--max-probes-per-host` (`120`), `--fail-on-warn`, `--version` (`-ldflags "-X main.version=..."`).
-    *   Wire `signal.NotifyContext` -> `targets.Load` -> `policy.Load` -> optional `--ca-bundle` -> `scanner.Run` -> `policy.Evaluate` + zero-initialized `Summary` rollup -> render stdout & files -> exit codes `0`–`3` per Component 8.
-    *   E2E tests run against local mock TLS, STARTTLS, and SSH endpoints asserting JSON/Markdown outputs, `--ca-bundle` / bad-flag validation, and exit codes `0`–`3`.
+    *   Expose and validate flags (`--concurrency <= 0`, `--max-probes-per-host <= 0`, `--timeout <= 0`, `--target-timeout <= 0`, `--per-host-delay < 0` exit `3`, supporting flags before/between/after targets and `--`): `--targets`, `--nmap-xml`, `--policy` (`nist`), `--policy-file`, `--ca-bundle` (replaces system roots; exits `3` on unreadable/invalid/empty PEM), `--ehlo-host` (`pqscout.local`), `--format` (`table`; `table|markdown|json`), `--json-out`, `--md-out`, `--concurrency` (`16`), `--per-host-delay` (`25ms`), `--timeout` (`5s`), `--target-timeout` (`60s`), `--max-probes-per-host` (`120`), `--fail-on-warn`, `--version` (`-ldflags "-X main.version=..."`).
+    *   Wire `signal.NotifyContext` -> `targets.Load` -> `policy.Load` -> optional `--ca-bundle` -> `scanner.Run` (dispatching `tlsprobe`, `quicprobe`, `dtlsprobe`, `openvpnprobe`, `sshprobe`, `ikeprobe`) -> `policy.Evaluate` + zero-initialized `Summary` rollup -> render stdout & files -> exit codes `0`–`3` per Component 8.
+    *   E2E tests run against local loopback TLS, STARTTLS, SSH, and UDP IKEv2/NAT-T endpoints asserting JSON/Markdown/table outputs, all 16 flags in interspersed positions, `--ca-bundle` / bad-flag validation, and exit codes `0`–`3`.
 
-#### 14. `README.md` (Create)
+#### 14. `README.md` and CI/Release Workflows (Create)
 
-*   **Type / Scope:** Repository documentation and package boundary reference.
-*   **Proposed Changes:** Document build command (`CGO_ENABLED=0 go build -o bin/pqc-scan ./cmd/pqc-scan`), CLI flags, target file / `nmap` XML / custom policy examples, exit code semantics, and package boundary contracts (`Interface`, `Invariants`, `Side Effects`, `Verification`) for `cmd/pqc-scan` and `internal/{model,targets,starttls,certinspect,tlsprobe,sshprobe,policy,scanner,report}`.
+*   **Type / Scope:** Repository documentation, MIT `LICENSE`, `.gitignore`, and GitHub Actions CI (`.github/workflows/ci.yml`) + cross-platform release pipeline (`.github/workflows/release.yml`).
 
 #### Phase 4 Verification Checkpoint
 
-*   `CGO_ENABLED=0 go build -o bin/pqc-scan ./cmd/pqc-scan && go vet ./... && go test -race -cover ./...`
+*   `CGO_ENABLED=0 go build -o bin/pqscout ./cmd/pqscout && go vet ./... && go test -count=1 -race -cover ./...`
+
+---
+
+### v0.2.0 Extensions (Implemented)
+
+The following additive packages were implemented after the v1 baseline without breaking `schema_version: "1.0"` or adding any external Go module dependencies:
+
+1.  **Risk Scoring & Concise Summary (`internal/policy/risk.go`):** Computes a `0–100` risk score (`-1` for error/unknown; KEX max 50 + Auth max 25 + Hygiene max 25; `0–20 low`, `21–45 medium`, `46–74 high`, `75–100 critical`) and a deterministic 1–2 sentence plain-English `Summary` surfaced in table/Markdown output while full cryptographic details remain in JSON.
+2.  **UDP Transport Support (`internal/scanner/scanner.go`):** Extends `pacedDialer` to dial `target.Protocol.TransportNetwork()` (`udp` vs `tcp`), keys the 3-strike circuit breaker by `(network, ip, port)`, and pins `*net.UDPAddr` remote IPs.
+3.  **IPsec IKEv2 / IKEv1 Prober & Policy (`internal/ikeprobe/`, `internal/policy/ike.go`):** Pure-stdlib UDP/500 (`ike://`) and NAT-T UDP/4500 (`ike-natt://`, RFC 3948 4-byte Non-ESP marker) prober implementing RFC 7296 `IKE_SA_INIT` (with `COOKIE` and `INVALID_KE_PAYLOAD` retries), RFC 9242 `INTERMEDIATE_EXCHANGE_SUPPORTED`, RFC 9370 `ADDKE1` + pure **ML-KEM-1024/768/512**, RFC 8784 `USE_PPK`, classical cipher/DH/PRF/integrity checks, and RFC 2409 IKEv1 detection.
+4.  **QUIC / HTTP/3 Prober (`internal/quicprobe/`):** Pure-stdlib RFC 9000 / RFC 9001 QUIC v1 prober (`quic://`, `http3://`, `h3://`, UDP/443) built on Go 1.26 `crypto/tls.QUICClient` + `crypto/hkdf` + AES-GCM & pure-Go RFC 8439 ChaCha20-Poly1305 packet/header protection, handling multi-packet ML-KEM ClientHello fragmentation, Retry tokens, exact ACK ranges, ALPN `h3`, PQC group enumeration, and full X.509 chain verification.
+5.  **DTLS VPN Prober (`internal/dtlsprobe/`):** Pure-stdlib RFC 9147 DTLS 1.3, RFC 6347 DTLS 1.2, and RFC 4347 DTLS 1.0 prober (`dtls://`, UDP/443) handling `HelloVerifyRequest` cookies, fragmented PQC ClientHello & Certificate reassembly, ML-KEM group enumeration, cipher hygiene, and X.509 verification.
+6.  **OpenVPN Control-Channel Prober (`internal/openvpnprobe/`):** Pure-stdlib UDP/1194 (`openvpn://`) and TCP/1194 (`openvpn-tcp://`) `P_CONTROL_HARD_RESET_CLIENT_V2` + `P_CONTROL_V1` reliable `net.Conn` adapter delegating inner TLS 1.3–1.0, ML-KEM PQC group, and X.509 inspection directly to `internal/tlsprobe`.
 
 ---
 
 ### Verification Plan
 
-*   **Compilation/Build:** `CGO_ENABLED=0 go build -o bin/pqc-scan ./cmd/pqc-scan`
-*   **Unit Tests (with race detector):** `go test -race -v ./...`
+*   **Compilation/Build:** `CGO_ENABLED=0 go build -o bin/pqscout ./cmd/pqscout`
+*   **Unit Tests (with race detector):** `go test -count=1 -race -v ./...`
 *   **Static Analysis & Linting:** `go vet ./...`
-*   **Test Coverage Requirement:** `go test -cover ./...` targeting >= 80% statement coverage across `internal/targets`, `internal/starttls`, `internal/certinspect`, `internal/tlsprobe`, `internal/sshprobe`, `internal/policy`, `internal/scanner`, and `internal/report`.
-*   **E2E/Integration:** Automated offline loopback test suite in `cmd/pqc-scan/main_test.go` exercising live Go 1.26 hybrid TLS 1.3 (`X25519MLKEM768`), TLS 1.2/1.0 legacy ciphers, expired/untrusted self-signed certs, static checked-in `mldsa65_cert.der` OID inspection, all 5 STARTTLS mocks, multi-host-key PQC SSH mock, `nmap` XML ingestion, custom YAML/JSON policy overrides, and CLI exit codes `0`–`3`.
+*   **Test Coverage Requirement:** `go test -count=1 -race -cover ./...` achieving >= 80% statement coverage across `cmd/pqscout`, `internal/targets`, `internal/starttls`, `internal/certinspect`, `internal/tlsprobe`, `internal/quicprobe`, `internal/dtlsprobe`, `internal/openvpnprobe`, `internal/sshprobe`, `internal/ikeprobe`, `internal/policy`, `internal/scanner`, and `internal/report`.
+*   **E2E/Integration:** Automated offline loopback test suite in `cmd/pqscout/main_test.go` and per-prober tests exercising live Go 1.26 hybrid TLS 1.3 (`X25519MLKEM768`), QUIC v1 (`crypto/tls.QUICServer` + Retry), DTLS 1.3/1.2/1.0, OpenVPN UDP/TCP, TLS 1.2/1.0 legacy ciphers, expired/untrusted self-signed certs, static checked-in `mldsa65_cert.der` OID inspection, all 5 STARTTLS mocks, multi-host-key PQC SSH mock, IKEv2/NAT-T/IKEv1 UDP mocks, `nmap` XML TCP+UDP ingestion, custom YAML/JSON policy overrides, all 16 CLI flags, and exit codes `0`–`3`.
 
 ## Additional Resources
 
@@ -631,10 +643,12 @@ type GradeVerdict struct {
 *   [BSI TR-02102-2 — Cryptographic Mechanisms: Use of Transport Layer Security (TLS)](https://www.bsi.bund.de/EN/Themen/Unternehmen-und-Organisationen/Standards-und-Zertifizierung/Technische-Richtlinien/TR-nach-Thema-sortiert/tr02102/tr02102_node.html)
 *   [ANSSI — Follow-Up Position Paper on Post-Quantum Cryptography](https://cyber.gouv.fr/en/publications/follow-position-paper-post-quantum-cryptography)
 *   [RFC 5246 (TLS 1.2)](https://datatracker.ietf.org/doc/html/rfc5246), [RFC 6066 (TLS Extensions / SNI)](https://datatracker.ietf.org/doc/html/rfc6066), [RFC 7919 (FFDHE)](https://datatracker.ietf.org/doc/html/rfc7919), [RFC 8446 (TLS 1.3)](https://datatracker.ietf.org/doc/html/rfc8446), [RFC 4253 (SSH Transport Layer)](https://datatracker.ietf.org/doc/html/rfc4253)
+*   [RFC 7296 (IKEv2)](https://datatracker.ietf.org/doc/html/rfc7296), [RFC 3948 (IPsec NAT-T)](https://datatracker.ietf.org/doc/html/rfc3948), [RFC 8784 (IKEv2 PPK)](https://datatracker.ietf.org/doc/html/rfc8784), [RFC 9242 (IKE_INTERMEDIATE)](https://datatracker.ietf.org/doc/html/rfc9242), [RFC 9370 (IKEv2 Multiple Key Exchanges / ADDKE)](https://datatracker.ietf.org/doc/html/rfc9370)
+*   [RFC 9000 (QUIC Transport)](https://datatracker.ietf.org/doc/html/rfc9000), [RFC 9001 (QUIC-TLS)](https://datatracker.ietf.org/doc/html/rfc9001), [RFC 6347 (DTLS 1.2)](https://datatracker.ietf.org/doc/html/rfc6347), [RFC 9147 (DTLS 1.3)](https://datatracker.ietf.org/doc/html/rfc9147), [RFC 8439 (ChaCha20-Poly1305)](https://datatracker.ietf.org/doc/html/rfc8439)
 
 ## Future Improvements
 
-*   **UDP PQC probing:** Add QUIC (HTTP/3) and DTLS (VPN gateway) probers once TCP perimeter scanning is stable.
 *   **Additional compliance exports & offline re-scoring:** Add CycloneDX 1.6 CBOM, CSV, and standalone HTML renderers—plus an offline `--from-json` policy re-evaluation mode—as projections over the canonical `schema_version: "1.0"` native JSON model.
 *   **Full TLS 1.3 pure-PQC certificate capture:** Upgrade native TLS 1.3 certificate parsing when Go's standard `crypto/x509` and `crypto/tls` add ML-DSA and SLH-DSA OID support, or add a dedicated TLS 1.3 record decryptor if pure-PQC WebPKI certificates become prevalent earlier.
 *   **Multi-IP expansion (`--resolve-all-ips`):** Optionally expand multi-A/AAAA hostnames into separate per-IP scan units to detect heterogeneous backends during staged PQC rollouts.
+*   **Offline WireGuard & OpenVPN `--tls-crypt` config auditor:** Optional local configuration-file inspection mode for gateways whose protocols intentionally drop unauthenticated probes.

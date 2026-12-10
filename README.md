@@ -89,7 +89,7 @@ pqscout --targets internal.txt --ca-bundle corp-ca.pem --policy bsi-anssi --fail
 ### Example Terminal Output
 ```text
 PQC Perimeter Assessment Report
-Policy: nist (base: nist) | Tool: v0.1.0 | Scanned: 2026-12-10T08:35:48Z | Duration: 801ms
+Policy: nist (base: nist) | Tool: v0.2.0 | Scanned: 2026-12-10T08:35:48Z | Duration: 801ms
 Summary: Total=1 Errored=0 Truncated=0 | Risk: critical=0 high=0 medium=0 low=1 unknown=0
 
 Endpoint          Protocol  Risk          Risk Summary
@@ -104,7 +104,7 @@ Full cryptographic observations (TLS versions, every accepted cipher suite, clas
 {
   "schema_version": "1.0",
   "scan_metadata": {
-    "tool_version": "v0.1.0",
+    "tool_version": "v0.2.0",
     "policy_name": "nist",
     "policy_base": "nist",
     "targets_total": 1
@@ -154,7 +154,7 @@ jq -r '.endpoints[] | select(.grade.risk.level == "critical" or .grade.risk.leve
 
 ## Built-in Policy Profiles
 
-| Policy (`--policy`) | Intended Standard | TLS PQC KEX | SSH PQC KEX | IPsec/IKEv2 PQC | Auth / Key Minimums & Expiry Cutoffs | Classical Hygiene |
+| Policy (`--policy`) | Intended Standard | TLS / QUIC / DTLS / OpenVPN PQC KEX | SSH PQC KEX | IPsec / IKEv2 PQC | Auth / Key Minimums & Expiry Cutoffs | Classical Hygiene |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`nist`** *(default)* | NIST IR 8547 (Commercial / Enterprise) | `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `MLKEM768`, `MLKEM1024` (`MLKEM512` = warn) | `mlkem768x25519-sha256`, `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`, `sntrup761*` | `ML-KEM-768`, `ML-KEM-1024` (`ML-KEM-512` & RFC 8784 `USE_PPK` = warn) | RSA >= 2048, ECC >= 256, EdDSA allowed; warn > `2030-12-31`, fail > `2035-12-31` | Min TLS 1.2 (warns if TLS 1.3 missing); fails TLS 1.0/1.1, RC4/3DES/NULL/SHA1/MD5; IKEv1 alongside IKEv2 = warn |
 | **`cnsa2`** | NSA CNSA 2.0 (National Security Systems) | `SecP384r1MLKEM1024`, `MLKEM1024` only | `mlkem1024nistp384-sha384` only | `ML-KEM-1024` only (`USE_PPK` = fail) | RSA >= 3072, ECC >= 384, **EdDSA disallowed**; warn > `2028-12-31`, fail > `2030-12-31` | **Min TLS 1.3**, `TLS_AES_256_GCM_SHA384` only; SSH AES-256 + SHA2-384/512 only; IKEv2 `AES-256-GCM-16` only; **any IKEv1 = fail** |
@@ -191,6 +191,10 @@ ldap.example.com ldaps
 ssh://bastion.example.com:2222
 ike://vpn.example.com
 ike-natt://vpn.example.com:4500
+quic://edge.example.com
+dtls://vpn.example.com:443
+openvpn://vpn.example.com:1194
+openvpn-tcp://vpn.example.com:443
 ```
 
 ### 3. Nmap XML Import (`--nmap-xml`)
@@ -307,9 +311,9 @@ go test -count=1 -race -cover ./...
 ```
 
 ### Creating a Release
-Pushing a semantic version tag (e.g., `v0.1.0`) triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml), which runs `go vet` + `go test -race`, cross-compiles static `CGO_ENABLED=0` binaries for Linux, macOS, and Windows (`amd64` + `arm64`), generates `SHA256SUMS.txt`, and publishes a GitHub Release automatically:
+Pushing a semantic version tag (e.g., `v0.2.0`) triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml), which runs `go vet` + `go test -race`, cross-compiles static `CGO_ENABLED=0` binaries for Linux, macOS, and Windows (`amd64` + `arm64`), generates `SHA256SUMS.txt`, and publishes a GitHub Release automatically:
 
 ```bash
-git tag -a v0.1.0 -m "Release v0.1.0"
-git push origin v0.1.0
+git tag -a v0.2.0 -m "Release v0.2.0"
+git push origin v0.2.0
 ```
