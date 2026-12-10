@@ -30,20 +30,20 @@ Download the latest static binary archive for your OS/architecture and `SHA256SU
 **Linux (`amd64` / `arm64`):**
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-tar -xzf pqscout_v0.1.0_linux_amd64.tar.gz
+tar -xzf pqscout_v0.1.1_linux_amd64.tar.gz
 ./pqscout --version
 ```
 
 **macOS (`arm64` Apple Silicon / `amd64` Intel):**
 ```bash
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-tar -xzf pqscout_v0.1.0_darwin_arm64.tar.gz
+tar -xzf pqscout_v0.1.1_darwin_arm64.tar.gz
 ./pqscout --version
 ```
 
 **Windows (`amd64` / `arm64`, PowerShell):**
 ```powershell
-Expand-Archive pqscout_v0.1.0_windows_amd64.zip -DestinationPath .\pqscout
+Expand-Archive pqscout_v0.1.1_windows_amd64.zip -DestinationPath .\pqscout
 .\pqscout\pqscout.exe --version
 ```
 
