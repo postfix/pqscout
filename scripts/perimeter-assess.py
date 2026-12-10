@@ -83,13 +83,15 @@ class RemediationAdvice:
 
 
 def parse_ct_entries(raw_text: str, root_domain: str) -> list[str]:
-    """Extract normalized, deduplicated FQDNs belonging to root_domain from crt.sh JSON or text."""
+    """Extract normalized, deduplicated FQDNs belonging to root_domain from crt.sh, certspotter, CSV, or text."""
     root = root_domain.strip().lower().rstrip(".")
     found: set[str] = set()
 
     def consider(candidate: str) -> None:
         for line in candidate.splitlines():
-            h = line.strip().lower().rstrip(".")
+            # Handle host,ip CSV lines (e.g., hackertarget hostsearch)
+            token = line.split(",", 1)[0]
+            h = token.strip().lower().rstrip(".")
             if h.startswith("*."):
                 h = h[2:]
             if not h or "*" in h or "@" in h or " " in h:
@@ -110,37 +112,96 @@ def parse_ct_entries(raw_text: str, root_domain: str) -> list[str]:
                 val = entry.get(key)
                 if isinstance(val, str):
                     consider(val)
+            dns_names = entry.get("dns_names")
+            if isinstance(dns_names, list):
+                for name in dns_names:
+                    if isinstance(name, str):
+                        consider(name)
     else:
         consider(stripped)
 
     return sorted(found)
 
 
-def fetch_ct_subdomains(domain: str, timeout: float = 30.0, retries: int = 3) -> list[str]:
-    """Query crt.sh JSON endpoint with polite retry/backoff for 429/502/503/504."""
-    q = urllib.parse.quote(f"%.{domain}")
-    url = f"https://crt.sh/?q={q}&output=json"
+def _http_get_text(url: str, timeout: float = 20.0) -> str:
     req = urllib.request.Request(
         url,
         headers={
             "User-Agent": "pqscout-perimeter-assess/1.0 (+https://github.com/postfix/pqscout)",
-            "Accept": "application/json",
+            "Accept": "application/json, text/plain, */*",
         },
     )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
 
-    last_err: Exception | None = None
-    for attempt in range(1, retries + 1):
+
+def _query_ct_provider(name: str, domain: str, timeout: float = 20.0) -> list[str]:
+    q_dom = urllib.parse.quote(domain)
+    if name == "certspotter":
+        url = f"https://api.certspotter.com/v1/issuances?domain={q_dom}&include_subdomains=true&expand=dns_names"
+        return parse_ct_entries(_http_get_text(url, timeout=timeout), domain)
+    if name == "crtsh":
+        q = urllib.parse.quote(f"%.{domain}")
+        url = f"https://crt.sh/?q={q}&output=json&deduplicate=Y"
+        last_err: Exception | None = None
+        for attempt in range(1, 3):
+            try:
+                return parse_ct_entries(_http_get_text(url, timeout=timeout), domain)
+            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+                last_err = exc
+                if attempt < 2:
+                    print(f"[ct] crt.sh attempt {attempt}/2 failed ({exc}); retrying in 2s...", file=sys.stderr)
+                    time.sleep(2)
+        raise RuntimeError(f"crt.sh failed: {last_err}")
+    if name == "hackertarget":
+        url = f"https://api.hackertarget.com/hostsearch/?q={q_dom}"
+        return parse_ct_entries(_http_get_text(url, timeout=timeout), domain)
+    raise ValueError(f"unknown CT source: {name}")
+
+
+def fetch_ct_subdomains(domain: str, source: str = "auto", timeout: float = 20.0) -> list[str]:
+    """
+    Fetch subdomains from Certificate Transparency / passive sources with automatic fallback.
+    - auto: tries certspotter -> crt.sh (deduplicate=Y) -> hackertarget, stopping at first non-empty source.
+    - all: queries all three sources and merges unique hostnames.
+    Always includes the apex domain if valid so temporary CT outages never block scanning.
+    """
+    providers = {
+        "auto": ["certspotter", "crtsh", "hackertarget"],
+        "all": ["certspotter", "crtsh", "hackertarget"],
+        "certspotter": ["certspotter"],
+        "crtsh": ["crtsh"],
+        "hackertarget": ["hackertarget"],
+    }[source]
+
+    merged: set[str] = set()
+    succeeded = False
+    errors_seen: list[str] = []
+
+    for prov in providers:
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-            return parse_ct_entries(raw, domain)
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-            last_err = exc
-            if attempt < retries:
-                wait = attempt * 3
-                print(f"[ct] crt.sh attempt {attempt}/{retries} failed ({exc}); retrying in {wait}s...", file=sys.stderr)
-                time.sleep(wait)
-    raise RuntimeError(f"failed to fetch CT records from crt.sh for {domain}: {last_err}")
+            print(f"[ct] querying {prov} for {domain}...", file=sys.stderr)
+            hosts = _query_ct_provider(prov, domain, timeout=timeout)
+            print(f"[ct] {prov} returned {len(hosts)} hostname(s)", file=sys.stderr)
+            merged.update(hosts)
+            if hosts:
+                succeeded = True
+                if source == "auto":
+                    break
+        except Exception as exc:
+            errors_seen.append(f"{prov}: {exc}")
+            print(f"[ct] {prov} unavailable ({exc}); falling back...", file=sys.stderr)
+
+    root = domain.strip().lower().rstrip(".")
+    if HOSTNAME_RE.match(root):
+        merged.add(root)
+
+    if not succeeded and errors_seen:
+        print(
+            f"[ct] warning: all CT sources failed ({'; '.join(errors_seen)}); proceeding with apex domain {root} only.",
+            file=sys.stderr,
+        )
+    return sorted(merged)
 
 
 def resolve_host(host: str) -> tuple[str, list[str]]:
@@ -177,7 +238,18 @@ def run_nmap(
 ) -> None:
     """Run nmap strictly on PQC-relevant ports with lightweight service version detection."""
     is_root = hasattr(os, "geteuid") and os.geteuid() == 0
-    cmd = [nmap_bin, "-Pn", "-sV", "--version-light", "--open", "-oX", str(xml_out), "-iL", str(hosts_file)]
+    cmd = [
+        nmap_bin,
+        "-Pn",
+        "-T4",
+        "--max-retries", "1",
+        "--host-timeout", "30s",
+        "-sV",
+        "--version-light",
+        "--open",
+        "-oX", str(xml_out),
+        "-iL", str(hosts_file),
+    ]
 
     if include_udp and is_root:
         cmd.extend(["-sS", "-sU", "-p", f"T:{NMAP_TCP_PORTS},U:{NMAP_UDP_PORTS}"])
@@ -505,11 +577,12 @@ def fingerprint_endpoint(
         return PlatformFingerprint("vpn_gateway", "DTLS VPN Gateway", nmap_ver, "medium", [f"protocol: dtls"])
 
     # --- 6. Cloud WAFs / CDNs / Managed Edge Gateways ---
-    if "cloudflare" in server_low or "cf-ray" in headers or any("cloudflare" in h for h in hints):
+    if "cloudflare" in server_low or "cloudflare" in nmap_low or "cf-ray" in headers or any("cloudflare" in h for h in hints):
         return PlatformFingerprint("cdn_waf", "Cloudflare WAF/CDN", "", "high", _collect_evidence(headers, nmap_svc, hints))
 
     if (
         "cloudfront" in server_low
+        or "cloudfront" in nmap_low
         or "cloudfront" in via_low
         or "x-amz-cf-id" in headers
         or "x-amz-cf-pop" in headers
@@ -883,7 +956,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--include-udp", action="store_true", help="Also scan UDP 443,500,1194,4500 in nmap (requires root)")
     ap.add_argument("--no-quic", action="store_true", help="Do not automatically probe quic://<host> for open HTTPS/443 endpoints")
     ap.add_argument("--skip-http-fingerprint", action="store_true", help="Skip non-intrusive HTTPS HEAD / platform fingerprinting")
-    ap.add_argument("--ct-file", default="", help="Use local crt.sh JSON or newline host list instead of querying crt.sh")
+    ap.add_argument(
+        "--ct-source",
+        default="auto",
+        choices=["auto", "certspotter", "crtsh", "hackertarget", "all"],
+        help="CT discovery source (default: auto -> certspotter, crt.sh, hackertarget fallback)",
+    )
+    ap.add_argument("--ct-file", default="", help="Use local crt.sh/certspotter JSON or newline host list instead of live CT queries")
     ap.add_argument("--nmap-xml", default="", help="Reuse existing nmap -oX XML file instead of running nmap")
     ap.add_argument("--pqscout-json", default="", help="Reuse existing pqscout.json to run fingerprinting + remediation only")
     return ap.parse_args(argv)
@@ -913,8 +992,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[ct] loading hosts from {args.ct_file}...", file=sys.stderr)
             ct_hosts = parse_ct_entries(Path(args.ct_file).read_text(encoding="utf-8"), domain)
         else:
-            print(f"[ct] querying crt.sh for %.{domain}...", file=sys.stderr)
-            ct_hosts = fetch_ct_subdomains(domain)
+            ct_hosts = fetch_ct_subdomains(domain, source=args.ct_source)
         ct_hosts_path.write_text("\n".join(ct_hosts) + ("\n" if ct_hosts else ""), encoding="utf-8")
         print(f"[ct] discovered {len(ct_hosts)} unique hostname(s) -> {ct_hosts_path}", file=sys.stderr)
 
@@ -990,13 +1068,22 @@ def main(argv: list[str] | None = None) -> int:
             or nmap_services.get((host, port, net_proto))
             or nmap_services.get((sni, port, net_proto))
         )
+        if nmap_svc is None and proto == "quic":
+            nmap_svc = (
+                nmap_services.get((resolved_ip, port, "tcp"))
+                or nmap_services.get((host, port, "tcp"))
+                or nmap_services.get((sni, port, "tcp"))
+            )
 
         http_headers: dict[str, str] = {}
         if not args.skip_http_fingerprint and ep.get("error") is None and proto in ("tls", "quic"):
             _, http_headers, _ = probe_http_headers(resolved_ip or host, port, sni or host)
 
-        dns_hints = lookup_ptr_and_cname(resolved_ip, sni or host)
-        fp = fingerprint_endpoint(ep, nmap_svc, http_headers, dns_hints)
+        # Fast-path fingerprint from HTTP headers + nmap before doing potentially slow reverse DNS PTR.
+        fp = fingerprint_endpoint(ep, nmap_svc, http_headers, [sni or host])
+        if fp.confidence != "high" and resolved_ip:
+            dns_hints = lookup_ptr_and_cname(resolved_ip, sni or host)
+            fp = fingerprint_endpoint(ep, nmap_svc, http_headers, dns_hints)
         rem = build_remediation(ep, fp, policy_base)
 
         enriched = dict(ep)

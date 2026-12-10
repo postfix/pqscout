@@ -26,6 +26,14 @@ class TestPerimeterAssess(unittest.TestCase):
         got_txt = MOD.parse_ct_entries("*.a.example.com\nb.example.com\nnotexample.com\n", "example.com")
         self.assertEqual(got_txt, ["a.example.com", "b.example.com"])
 
+        certspotter_json = json.dumps([
+            {"dns_names": ["*.cdn.example.com", "mail.example.com", "unrelated.net"]},
+        ])
+        self.assertEqual(MOD.parse_ct_entries(certspotter_json, "example.com"), ["cdn.example.com", "mail.example.com"])
+
+        ht_csv = "www.example.com,93.184.216.34\napi.example.com,93.184.216.35\nother.com,1.2.3.4\n"
+        self.assertEqual(MOD.parse_ct_entries(ht_csv, "example.com"), ["api.example.com", "www.example.com"])
+
     def test_parse_nmap_services(self) -> None:
         xml_text = """<?xml version="1.0"?>
 <nmaprun>
