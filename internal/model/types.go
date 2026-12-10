@@ -30,8 +30,12 @@ const (
 	ProtocolPOP3    Protocol = "pop3"
 	ProtocolLDAP    Protocol = "ldap"
 	ProtocolFTP     Protocol = "ftp"
-	ProtocolIKE     Protocol = "ike"
-	ProtocolIKENATT Protocol = "ike-natt"
+	ProtocolIKE        Protocol = "ike"
+	ProtocolIKENATT    Protocol = "ike-natt"
+	ProtocolQUIC       Protocol = "quic"
+	ProtocolDTLS       Protocol = "dtls"
+	ProtocolOpenVPN    Protocol = "openvpn"
+	ProtocolOpenVPNTCP Protocol = "openvpn-tcp"
 )
 
 func (p Protocol) IsSTARTTLS() bool {
@@ -44,15 +48,27 @@ func (p Protocol) IsSTARTTLS() bool {
 }
 
 func (p Protocol) IsTLSFamily() bool {
-	return p == ProtocolTLS || p.IsSTARTTLS()
+	return p == ProtocolTLS || p == ProtocolQUIC || p == ProtocolDTLS || p == ProtocolOpenVPN || p == ProtocolOpenVPNTCP || p.IsSTARTTLS()
 }
 
 func (p Protocol) IsIKE() bool {
 	return p == ProtocolIKE || p == ProtocolIKENATT
 }
 
+func (p Protocol) IsQUIC() bool {
+	return p == ProtocolQUIC
+}
+
+func (p Protocol) IsDTLS() bool {
+	return p == ProtocolDTLS
+}
+
+func (p Protocol) IsOpenVPN() bool {
+	return p == ProtocolOpenVPN || p == ProtocolOpenVPNTCP
+}
+
 func (p Protocol) TransportNetwork() string {
-	if p.IsIKE() {
+	if p.IsIKE() || p.IsQUIC() || p.IsDTLS() || p == ProtocolOpenVPN {
 		return "udp"
 	}
 	return "tcp"
@@ -200,6 +216,10 @@ type NamedGroupInfo struct {
 type TLSResult struct {
 	StartTLSUsed         bool              `json:"starttls_used"` // true whenever a STARTTLS protocol path is attempted
 	StartTLSSupported    *bool             `json:"starttls_supported,omitempty"`
+	QUICVersion          string            `json:"quic_version,omitempty"` // e.g. "QUIC v1" for quic:// endpoints
+	DTLSVersion          string            `json:"dtls_version,omitempty"` // e.g. "DTLS 1.3" | "DTLS 1.2" | "DTLS 1.0"
+	VPNTransport         string            `json:"vpn_transport,omitempty"` // e.g. "openvpn-udp" | "openvpn-tcp"
+	ALPN                 string            `json:"alpn,omitempty"`          // negotiated ALPN e.g. "h3"
 	NegotiatedVersion    string            `json:"negotiated_version,omitempty"`
 	NegotiatedCipher     string            `json:"negotiated_cipher,omitempty"`
 	NegotiatedGroup      string            `json:"negotiated_group,omitempty"`

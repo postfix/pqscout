@@ -390,4 +390,42 @@ func TestLoadIKETargetsAndNmapUDP(t *testing.T) {
 	if !reflect.DeepEqual(nmapRes.Targets, wantNmap) {
 		t.Fatalf("Nmap IKE Targets mismatch:\ngot:  %+v\nwant: %+v", nmapRes.Targets, wantNmap)
 	}
+
+	// QUIC / HTTP3 targets (CLI URIs + nmap UDP quic/http3).
+	qRes, err := Load([]string{
+		"quic://edge.example.com",
+		"http3://edge.example.com:8443",
+		"h3://192.0.2.90",
+	}, "", "")
+	if err != nil {
+		t.Fatalf("Load QUIC URIs error = %v", err)
+	}
+	wantQUIC := []model.Target{
+		{Host: "edge.example.com", Port: 443, Protocol: model.ProtocolQUIC, SNI: "edge.example.com", Source: "cli"},
+		{Host: "edge.example.com", Port: 8443, Protocol: model.ProtocolQUIC, SNI: "edge.example.com", Source: "cli"},
+		{Host: "192.0.2.90", Port: 443, Protocol: model.ProtocolQUIC, SNI: "", Source: "cli", InitWarnings: []string{"missing_sni_hostname"}},
+	}
+	if !reflect.DeepEqual(qRes.Targets, wantQUIC) {
+		t.Fatalf("QUIC Targets mismatch:\ngot:  %+v\nwant: %+v", qRes.Targets, wantQUIC)
+	}
+
+	// DTLS and OpenVPN (UDP & TCP) targets.
+	vpnRes, err := Load([]string{
+		"dtls://vpn.example.com",
+		"openvpn://vpn.example.com",
+		"openvpn-tcp://vpn.example.com:443",
+		"vpn2.example.com:1194",
+	}, "", "")
+	if err != nil {
+		t.Fatalf("Load DTLS/OpenVPN URIs error = %v", err)
+	}
+	wantVPN := []model.Target{
+		{Host: "vpn.example.com", Port: 443, Protocol: model.ProtocolDTLS, SNI: "vpn.example.com", Source: "cli"},
+		{Host: "vpn.example.com", Port: 1194, Protocol: model.ProtocolOpenVPN, SNI: "vpn.example.com", Source: "cli"},
+		{Host: "vpn.example.com", Port: 443, Protocol: model.ProtocolOpenVPNTCP, SNI: "vpn.example.com", Source: "cli"},
+		{Host: "vpn2.example.com", Port: 1194, Protocol: model.ProtocolOpenVPN, SNI: "vpn2.example.com", Source: "cli"},
+	}
+	if !reflect.DeepEqual(vpnRes.Targets, wantVPN) {
+		t.Fatalf("DTLS/OpenVPN Targets mismatch:\ngot:  %+v\nwant: %+v", vpnRes.Targets, wantVPN)
+	}
 }

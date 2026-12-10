@@ -16,9 +16,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/postfix/pqscout/internal/dtlsprobe"
 	"github.com/postfix/pqscout/internal/ikeprobe"
 	"github.com/postfix/pqscout/internal/model"
+	"github.com/postfix/pqscout/internal/openvpnprobe"
 	"github.com/postfix/pqscout/internal/policy"
+	"github.com/postfix/pqscout/internal/quicprobe"
 	"github.com/postfix/pqscout/internal/report"
 	"github.com/postfix/pqscout/internal/scanner"
 	"github.com/postfix/pqscout/internal/sshprobe"
@@ -97,16 +100,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	tlsProber := tlsprobe.NewProber(rootPool, opts.ehloHost)
 	sshProber := sshprobe.NewProber()
 	ikeProber := ikeprobe.NewProber()
+	quicProber := quicprobe.NewProber(rootPool)
+	dtlsProber := dtlsprobe.NewProber(rootPool)
+	ovpnProber := openvpnprobe.NewProber(rootPool)
 	probers := map[model.Protocol]model.Prober{
-		model.ProtocolTLS:     tlsProber,
-		model.ProtocolSMTP:    tlsProber,
-		model.ProtocolIMAP:    tlsProber,
-		model.ProtocolPOP3:    tlsProber,
-		model.ProtocolLDAP:    tlsProber,
-		model.ProtocolFTP:     tlsProber,
-		model.ProtocolSSH:     sshProber,
-		model.ProtocolIKE:     ikeProber,
-		model.ProtocolIKENATT: ikeProber,
+		model.ProtocolTLS:        tlsProber,
+		model.ProtocolSMTP:       tlsProber,
+		model.ProtocolIMAP:       tlsProber,
+		model.ProtocolPOP3:       tlsProber,
+		model.ProtocolLDAP:       tlsProber,
+		model.ProtocolFTP:        tlsProber,
+		model.ProtocolSSH:        sshProber,
+		model.ProtocolIKE:        ikeProber,
+		model.ProtocolIKENATT:    ikeProber,
+		model.ProtocolQUIC:       quicProber,
+		model.ProtocolDTLS:       dtlsProber,
+		model.ProtocolOpenVPN:    ovpnProber,
+		model.ProtocolOpenVPNTCP: ovpnProber,
 	}
 
 	cfg := scanner.Config{

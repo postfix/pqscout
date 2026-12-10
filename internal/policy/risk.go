@@ -140,11 +140,20 @@ func primaryKEXSentence(res model.EndpointResult, verdict model.GradeVerdict, po
 	switch verdict.KEXHNDL.Status {
 	case model.GradePass:
 		if res.TLS != nil {
+			transport := "TLS 1.3"
+			switch {
+			case res.TLS.QUICVersion != "":
+				transport = "QUIC/TLS 1.3"
+			case res.TLS.DTLSVersion != "":
+				transport = res.TLS.DTLSVersion
+			case res.TLS.VPNTransport != "":
+				transport = "OpenVPN TLS 1.3"
+			}
 			group := bestApprovedTLSGroup(res.TLS, pol.KEX)
 			if group != "" {
-				return fmt.Sprintf("Supports approved PQC key exchange (%s), protecting TLS 1.3 sessions against harvest-now-decrypt-later attacks.", group)
+				return fmt.Sprintf("Supports approved PQC key exchange (%s), protecting %s sessions against harvest-now-decrypt-later attacks.", group, transport)
 			}
-			return "Supports approved PQC key exchange, protecting TLS 1.3 sessions against harvest-now-decrypt-later attacks."
+			return fmt.Sprintf("Supports approved PQC key exchange, protecting %s sessions against harvest-now-decrypt-later attacks.", transport)
 		}
 		if res.SSH != nil {
 			kex := bestApprovedSSHKEX(res.SSH, pol.KEX)

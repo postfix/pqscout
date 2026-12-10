@@ -5,7 +5,7 @@
 [![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-**`pqscout`** is a fast, single-binary Go CLI tool for assessing **Post-Quantum Cryptography (PQC)** readiness across an organization's external or internal perimeter. It probes explicitly supplied **TLS / SSL-VPN**, **TCP STARTTLS** (`smtp`, `imap`, `pop3`, `ldap`, `ftp`), **SSH**, and **IPsec IKEv2 / IKEv1** (`ike://`, `ike-natt://`) endpoints — with zero external runtime binaries — and grades every endpoint against **NIST IR 8547**, **NSA CNSA 2.0**, **BSI/ANSSI**, or custom YAML/JSON policies.
+**`pqscout`** is a fast, single-binary Go CLI tool for assessing **Post-Quantum Cryptography (PQC)** readiness across an organization's external or internal perimeter. It probes explicitly supplied **TLS / SSL-VPN**, **QUIC / HTTP/3** (`quic://`), **DTLS VPNs** (`dtls://`), **OpenVPN** (`openvpn://` UDP & `openvpn-tcp://`), **TCP STARTTLS** (`smtp`, `imap`, `pop3`, `ldap`, `ftp`), **SSH**, and **IPsec IKEv2 / IKEv1** (`ike://`, `ike-natt://`) endpoints — with zero external runtime binaries — and grades every endpoint against **NIST IR 8547**, **NSA CNSA 2.0**, **BSI/ANSSI**, or custom YAML/JSON policies.
 
 ---
 
@@ -13,6 +13,9 @@
 
 - **Multi-protocol perimeter coverage**
   - **TLS & SSL-VPNs** (`tls://`, `https://`, `smtps://`, `imaps://`, `pop3s://`, `ldaps://`, `ftps://`): TLS 1.3–1.0 version & cipher enumeration, hybrid/pure ML-KEM key-exchange detection (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `MLKEM512/768/1024`), preference detection, and full X.509 certificate chain & OID inspection (including FIPS 204 **ML-DSA** and FIPS 205 **SLH-DSA** OIDs).
+  - **QUIC / HTTP/3** (`quic://`, `http3://`, `h3://` on UDP/443): Pure-stdlib RFC 9000 / RFC 9001 QUIC v1 handshake (including multi-packet PQC ClientHello fragmentation, Retry tokens, ALPN `h3`, AES-GCM & ChaCha20-Poly1305 packet protection), hybrid ML-KEM key-exchange enumeration, and full X.509 certificate chain verification.
+  - **DTLS VPN Transports** (`dtls://` on UDP/443): RFC 9147 DTLS 1.3, RFC 6347 DTLS 1.2, and legacy DTLS 1.0 probing (HelloVerifyRequest cookie handling, fragmented PQC ClientHello / Certificate reassembly, ML-KEM group enumeration, cipher hygiene, and X.509 certificate inspection).
+  - **OpenVPN Gateways** (`openvpn://` UDP/1194 & `openvpn-tcp://` TCP/1194): Native `P_CONTROL_HARD_RESET_CLIENT_V2` + `P_CONTROL_V1` control-channel framing driving full TLS 1.3–1.0, ML-KEM PQC group, and X.509 certificate inspection.
   - **TCP STARTTLS** (`smtp`, `imap`, `pop3`, `ldap`, `ftp`): Native protocol upgrades followed by full TLS/PQC/X.509 inspection.
   - **SSH** (`ssh://`): Unauthenticated `KEXINIT` and host-key / OpenSSH host-certificate inspection (`mlkem768x25519-sha256`, `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`, `sntrup761x25519-sha512`, RSA/ECDSA/Ed25519/PQC host keys, certificate lifetimes).
   - **IPsec VPN Gateways** (`ike://` UDP/500 & `ike-natt://` UDP/4500): Unauthenticated IKEv2 `IKE_SA_INIT` probing (with transparent RFC 7296 `COOKIE` and `INVALID_KE_PAYLOAD` retries), RFC 9370 `ADDKE1` / pure **ML-KEM-1024 / 768 / 512** detection, RFC 8784 `USE_PPK` detection, classical cipher/DH/PRF/integrity checks, and legacy **IKEv1** detection.
@@ -30,20 +33,20 @@ Download the latest static binary archive for your OS/architecture and `SHA256SU
 **Linux (`amd64` / `arm64`):**
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-tar -xzf pqscout_v0.1.1_linux_amd64.tar.gz
+tar -xzf pqscout_v0.2.0_linux_amd64.tar.gz
 ./pqscout --version
 ```
 
 **macOS (`arm64` Apple Silicon / `amd64` Intel):**
 ```bash
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-tar -xzf pqscout_v0.1.1_darwin_arm64.tar.gz
+tar -xzf pqscout_v0.2.0_darwin_arm64.tar.gz
 ./pqscout --version
 ```
 
 **Windows (`amd64` / `arm64`, PowerShell):**
 ```powershell
-Expand-Archive pqscout_v0.1.1_windows_amd64.zip -DestinationPath .\pqscout
+Expand-Archive pqscout_v0.2.0_windows_amd64.zip -DestinationPath .\pqscout
 .\pqscout\pqscout.exe --version
 ```
 
@@ -67,8 +70,8 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=dev" -o bin/pqs
 # Scan a single HTTPS endpoint (concise Risk Score + summary on stdout)
 pqscout example.com
 
-# Scan mixed TLS, IPsec VPN, SSH, and SMTP STARTTLS endpoints and save full JSON details
-pqscout https://vpn.example.com ike://vpn.example.com ssh://bastion.example.com smtp://mail.example.com:587 --json-out report.json
+# Scan mixed TLS, QUIC/HTTP3, DTLS, OpenVPN, IPsec, SSH, and SMTP STARTTLS endpoints
+pqscout https://example.com quic://example.com dtls://vpn.example.com openvpn://vpn.example.com ike://vpn.example.com ssh://bastion.example.com --json-out report.json
 
 # Audit under NSA CNSA 2.0 policy
 pqscout --policy cnsa2 https://example.com ike://vpn.example.com --json-out cnsa2-report.json
@@ -171,8 +174,8 @@ Each endpoint is scored across three independent dimensions (`KEX/HNDL` up to 50
 
 ### 1. Direct CLI Arguments
 Flags may appear before, between, or after targets (use `--` to terminate flag parsing):
-- Schemeless host: `example.com` (defaults to `tls` on port `443`), `bastion.example.com:22` (`ssh`), `vpn.example.com:500` (`ike`), `vpn.example.com:4500` (`ike-natt`)
-- Explicit URIs: `https://`, `tls://`, `smtps://`, `imaps://`, `pop3s://`, `ldaps://`, `ftps://`, `smtp://`, `imap://`, `pop3://`, `ldap://`, `ftp://`, `ssh://`, `ike://`, `ikev2://`, `ipsec://`, `ike-natt://`
+- Schemeless host: `example.com` (`tls:443`), `bastion.example.com:22` (`ssh`), `vpn.example.com:500` (`ike`), `vpn.example.com:4500` (`ike-natt`), `vpn.example.com:1194` (`openvpn`)
+- Explicit URIs: `https://`, `tls://`, `quic://`, `http3://`, `h3://`, `dtls://`, `openvpn://`, `ovpn://`, `openvpn-udp://`, `openvpn-tcp://`, `ovpn-tcp://`, `smtps://`, `imaps://`, `pop3s://`, `ldaps://`, `ftps://`, `smtp://`, `imap://`, `pop3://`, `ldap://`, `ftp://`, `ssh://`, `ike://`, `ikev2://`, `ipsec://`, `ike-natt://`
 - Explicit SNI override for IP/virtual-host targets: `tls://203.0.113.10:443?sni=api.example.com`
 
 *(CIDR ranges and wildcard hostnames are intentionally rejected to keep scans strictly scoped to explicit assets.)*
@@ -191,11 +194,11 @@ ike-natt://vpn.example.com:4500
 ```
 
 ### 3. Nmap XML Import (`--nmap-xml`)
-Imports open TCP services (`https`, `https-alt`, `tunnel="ssl"`, `smtps`, `imaps`, `pop3s`, `ldaps`, `ftps`, `smtp`, `submission`, `imap`, `pop3`, `ldap`, `ftp`, `ssh`) and open UDP IPsec ports (`500/isakmp`, `4500/nat-t-ike`) from `nmap -oX` files (up to `64 MiB`), automatically deriving SNI from `<hostname type="user">` or PTR records for TLS-family ports.
+Imports open TCP services (`https`, `https-alt`, `tunnel="ssl"`, `smtps`, `imaps`, `pop3s`, `ldaps`, `ftps`, `smtp`, `submission`, `imap`, `pop3`, `ldap`, `ftp`, `ssh`, `openvpn`) and open UDP services (`500/isakmp`, `4500/nat-t-ike`, `1194/openvpn`, `quic`/`http3`, `dtls`) from `nmap -oX` files (up to `64 MiB`), automatically deriving SNI from `<hostname type="user">` or PTR records for TLS-family ports.
 
 Example `nmap` discovery command:
 ```bash
-nmap -sS -sU -sV -p T:21,22,25,110,143,389,443,465,587,636,990,993,995,8443,U:500,4500 -oX perimeter.xml -iL hosts.txt
+nmap -sS -sU -sV -p T:21,22,25,110,143,389,443,465,587,636,990,993,995,1194,8443,U:443,500,1194,4500 -oX perimeter.xml -iL hosts.txt
 pqscout --nmap-xml perimeter.xml --concurrency 64 --json-out nmap-pqc.json
 ```
 
@@ -277,15 +280,17 @@ classical_hygiene:
 
 ## Protocol Notes & Scope
 
-- **Unauthenticated & passive**: `pqscout` never authenticates to SSH, SMTP/IMAP/POP3/LDAP/FTP, or IPsec gateways.
+- **Unauthenticated & passive**: `pqscout` never authenticates to SSH, SMTP/IMAP/POP3/LDAP/FTP, OpenVPN, or IPsec gateways.
 - **IPsec gateway certificates**: By protocol design (RFC 7296), IKEv2 sends the responder's X.509 certificate encrypted inside `IKE_AUTH` rather than `IKE_SA_INIT`. Unauthenticated perimeter scanning audits IKEv2 PQC KEX (RFC 9370 ML-KEM / RFC 8784 PPK), classical ciphers/DH/hashes, and legacy IKEv1; IPsec gateway certificates should be audited out-of-band via PKI/config inventory.
-- **Out of scope**: DTLS-only UDP VPN transports, WireGuard, OpenVPN-UDP, and automatic subnet/CIDR discovery.
+- **OpenVPN `--tls-auth` / `--tls-crypt`**: OpenVPN servers hardened with static HMAC/wrapping keys (`--tls-auth` or `--tls-crypt`) silently drop unauthenticated `P_CONTROL_HARD_RESET_CLIENT_V2` packets; `pqscout` reports a timeout at `openvpn_reset` noting that static key wrapping may be active.
+- **Why WireGuard is intentionally excluded from network probing**: WireGuard (`Noise_IKpsk2`) silently drops all UDP packets that do not prove knowledge of a pre-shared peer static public key, and it has no algorithm negotiation (hardcoded to Curve25519 + ChaCha20-Poly1305 + BLAKE2s with optional static 256-bit `PresharedKey` or out-of-band Rosenpass ML-KEM). WireGuard PQC posture must therefore be audited from server/peer configuration rather than unauthenticated network scans.
+- **Out of scope**: Automatic subnet/CIDR discovery and authenticated service probes.
 
 ---
 
 ## Architecture & Development
 
-Pipeline: `Load (targets) -> Scan (scanner + tlsprobe/starttls/certinspect/sshprobe/ikeprobe) -> Evaluate (policy) -> Render (report)`.
+Pipeline: `Load (targets) -> Scan (scanner + tlsprobe/quicprobe/dtlsprobe/openvpnprobe/starttls/certinspect/sshprobe/ikeprobe) -> Evaluate (policy) -> Render (report)`.
 
 - Detailed design specification: [docs/designs/pqc-perimeter-assessment.md](./docs/designs/pqc-perimeter-assessment.md)
 

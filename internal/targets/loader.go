@@ -55,6 +55,15 @@ var supportedSchemes = map[string]schemeInfo{
 	"ikev2":    {protocol: model.ProtocolIKE, defaultPort: 500},
 	"ipsec":    {protocol: model.ProtocolIKE, defaultPort: 500},
 	"ike-natt": {protocol: model.ProtocolIKENATT, defaultPort: 4500},
+	"quic":        {protocol: model.ProtocolQUIC, defaultPort: 443},
+	"http3":       {protocol: model.ProtocolQUIC, defaultPort: 443},
+	"h3":          {protocol: model.ProtocolQUIC, defaultPort: 443},
+	"dtls":        {protocol: model.ProtocolDTLS, defaultPort: 443},
+	"openvpn":     {protocol: model.ProtocolOpenVPN, defaultPort: 1194},
+	"ovpn":        {protocol: model.ProtocolOpenVPN, defaultPort: 1194},
+	"openvpn-udp": {protocol: model.ProtocolOpenVPN, defaultPort: 1194},
+	"openvpn-tcp": {protocol: model.ProtocolOpenVPNTCP, defaultPort: 1194},
+	"ovpn-tcp":    {protocol: model.ProtocolOpenVPNTCP, defaultPort: 1194},
 }
 
 type targetKey struct {
@@ -352,6 +361,8 @@ func mapNmapPortService(port int, svc *nmapService) (model.Protocol, bool) {
 			return model.ProtocolFTP, true
 		case "ssh":
 			return model.ProtocolSSH, true
+		case "openvpn":
+			return model.ProtocolOpenVPNTCP, true
 		default:
 			return "", false
 		}
@@ -385,6 +396,12 @@ func mapNmapUDPPortService(port int, svc *nmapService) (model.Protocol, bool) {
 			return model.ProtocolIKE, true
 		case "nat-t-ike", "ipsec-nat-t", "ike-natt":
 			return model.ProtocolIKENATT, true
+		case "quic", "http3", "h3":
+			return model.ProtocolQUIC, true
+		case "dtls":
+			return model.ProtocolDTLS, true
+		case "openvpn":
+			return model.ProtocolOpenVPN, true
 		default:
 			return "", false
 		}
@@ -395,6 +412,8 @@ func mapNmapUDPPortService(port int, svc *nmapService) (model.Protocol, bool) {
 		return model.ProtocolIKE, true
 	case 4500:
 		return model.ProtocolIKENATT, true
+	case 1194:
+		return model.ProtocolOpenVPN, true
 	default:
 		return "", false
 	}
@@ -540,6 +559,8 @@ func inferProtocolFromPort(port int) model.Protocol {
 		return model.ProtocolIKE
 	case 4500:
 		return model.ProtocolIKENATT
+	case 1194:
+		return model.ProtocolOpenVPN
 	default:
 		return model.ProtocolTLS
 	}
