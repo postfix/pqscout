@@ -92,6 +92,11 @@ pqscout --nmap-xml perimeter.xml --policy nist --json-out nmap-pqc.json
 pqscout --targets internal.txt --ca-bundle corp-ca.pem --policy bsi-anssi --fail-on-warn --json-out internal.json
 ```
 
+### Executive HTML Dashboard (`--html-out` / `--format html`)
+Generate a single self-contained offline HTML5 report with executive KPI cards, interactive SVG charts (Risk Distribution donut, PQC Compliance Dimensions, clickable CA Issuers / Cloud & CDN Providers / Servers bar charts), live search, multi-column filtering/sorting, expandable endpoint details, and CSV export:
+
+![pqscout Executive HTML Report](./docs/images/html-report.png)
+
 ### Example Terminal Output
 ```text
 PQC Perimeter Assessment Report
