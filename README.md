@@ -206,6 +206,26 @@ nmap -sS -sU -sV -p T:21,22,25,110,143,389,443,465,587,636,990,993,995,1194,8443
 pqscout --nmap-xml perimeter.xml --concurrency 64 --json-out nmap-pqc.json
 ```
 
+### 4. Automated CT Discovery + Nmap + Platform Remediation (`scripts/perimeter-assess.py`)
+For full domain-level perimeter assessments, [scripts/perimeter-assess.py](./scripts/perimeter-assess.py) (Python 3.10+ stdlib only, zero pip dependencies) automates the entire pipeline:
+1. Discovers subdomains for a target domain from **Certificate Transparency (`crt.sh`)** and filters to DNS-resolvable live hosts.
+2. Runs **`nmap -sV --version-light`** strictly on PQC-relevant TCP ports (`21,22,25,110,143,389,443,465,587,636,990,993,995,1194,8443`, plus UDP `443,500,1194,4500` with `--include-udp` when run as root).
+3. Feeds the `nmap` XML (plus automatic `quic://<host>:443` targets) into **`pqscout`**.
+4. Fingerprints the edge/service platform (**Cloudflare WAF/CDN**, **AWS CloudFront/ALB**, **GCP Cloud Load Balancer/Cloud Armor**, **Azure Front Door**, **Akamai**, **Fastly**, **Imperva**, **Nginx**, **Apache**, **HAProxy**, **Envoy**, **Caddy**, **IIS**, **F5 BIG-IP**, **Palo Alto GlobalProtect**, **Cisco AnyConnect/ASA/FTD**, **Fortinet FortiGate**, **Ivanti/Pulse**, **strongSwan**, **OpenVPN**, **OpenSSH**, **Postfix**, **Exim**, **Exchange**, **Dovecot**, **OpenLDAP**, **FTP**).
+5. Writes an enriched **`remediation.json`** and a grouped, platform-specific **`remediation.md`** with concrete config/upgrade recommendations per platform.
+
+```bash
+# Full CT -> nmap -> pqscout -> platform remediation audit
+./scripts/perimeter-assess.py example.com --policy nist --concurrency 64 --out-dir ./pqc-audit-example
+
+# Include UDP IPsec/DTLS/OpenVPN port scanning (requires root for nmap -sU)
+sudo ./scripts/perimeter-assess.py example.com --include-udp --policy cnsa2
+
+# Reuse an existing nmap XML or pqscout.json without re-scanning
+./scripts/perimeter-assess.py example.com --nmap-xml ./perimeter.xml --policy nist
+./scripts/perimeter-assess.py example.com --nmap-xml ./perimeter.xml --pqscout-json ./pqscout.json
+```
+
 ---
 
 ## Custom Policy Override (`--policy-file`)

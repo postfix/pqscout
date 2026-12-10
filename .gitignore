@@ -5,12 +5,15 @@ dist/
 /pqscout.exe
 
 # Scan outputs & coverage
+pqc-audit-*/
 report.json
 report.md
 *.out
 coverage.txt
 
 # Local scratch & editor files
+__pycache__/
+*.pyc
 .scratch/
 .DS_Store
 .idea/

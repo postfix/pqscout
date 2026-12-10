@@ -39,3 +39,6 @@ jobs:
         run: |
           ./bin/pqscout --version
           ./bin/pqscout --help
+
+      - name: Run perimeter automation script tests
+        run: python3 -m unittest -v scripts/test_perimeter_assess.py
