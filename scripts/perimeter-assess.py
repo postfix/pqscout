@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -259,6 +260,49 @@ def fetch_ct_subdomains(domain: str, source: str = "auto", timeout: float = 25.0
     return sorted(merged)
 
 
+def find_dnsx() -> str | None:
+    found = shutil.which("dnsx")
+    if found:
+        return found
+    go_bin = Path.home() / "go" / "bin" / "dnsx"
+    if go_bin.is_file() and os.access(go_bin, os.X_OK):
+        return str(go_bin)
+    return None
+
+
+def is_public_ip(ip_str: str) -> bool:
+    try:
+        return ipaddress.ip_address(ip_str).is_global
+    except ValueError:
+        return False
+
+
+def parse_dnsx_jsonl(raw: str, include_private_ips: bool = False) -> dict[str, list[str]]:
+    """Parse dnsx -a -aaaa -resp -json -silent output into {host: [ips]}."""
+    live: dict[str, set[str]] = {}
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        host = (obj.get("host") or "").strip().lower().rstrip(".")
+        if not host:
+            continue
+        ips: list[str] = []
+        for field_name in ("a", "aaaa"):
+            vals = obj.get(field_name)
+            if isinstance(vals, list):
+                for ip in vals:
+                    if isinstance(ip, str) and (include_private_ips or is_public_ip(ip)):
+                        ips.append(ip)
+        if ips:
+            live.setdefault(host, set()).update(ips)
+    return {h: sorted(v) for h, v in sorted(live.items())}
+
+
 def resolve_host(host: str) -> tuple[str, list[str]]:
     """Resolve A/AAAA addresses for host; returns (host, sorted_unique_ips)."""
     try:
@@ -269,14 +313,132 @@ def resolve_host(host: str) -> tuple[str, list[str]]:
         return host, []
 
 
-def filter_live_hosts(hosts: list[str], workers: int = 128) -> dict[str, list[str]]:
-    """Concurrently resolve hosts and return {host: [ips]} for resolvable hosts."""
+def filter_live_hosts(
+    hosts: list[str],
+    hosts_file: Path | None = None,
+    include_private_ips: bool = False,
+    workers: int = 128,
+) -> dict[str, list[str]]:
+    """
+    Resolve hosts concurrently and return {host: [ips]}.
+    Uses dnsx (when installed) for high-speed bulk DNS (10k hosts in ~10s);
+    falls back to threaded stdlib resolution with live progress updates.
+    """
+    dnsx_bin = find_dnsx()
+    if dnsx_bin and hosts_file and hosts_file.exists():
+        print(f"[dns] resolving {len(hosts)} hostname(s) via dnsx ({dnsx_bin})...", file=sys.stderr)
+        t0 = time.time()
+        res = subprocess.run(
+            [dnsx_bin, "-l", str(hosts_file), "-a", "-aaaa", "-resp", "-json", "-silent", "-t", "200"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 or res.stdout.strip():
+            live = parse_dnsx_jsonl(res.stdout, include_private_ips=include_private_ips)
+            print(f"[dns] dnsx resolved {len(live)}/{len(hosts)} live public host(s) in {time.time()-t0:.1f}s", file=sys.stderr)
+            return live
+        print(f"[dns] dnsx exited {res.returncode}; falling back to Python resolver...", file=sys.stderr)
+
+    print(f"[dns] resolving {len(hosts)} hostname(s) with {workers} threads...", file=sys.stderr)
     live: dict[str, list[str]] = {}
+    t0 = time.time()
+    done = 0
+    total = len(hosts)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         for host, ips in pool.map(resolve_host, hosts):
-            if ips:
-                live[host] = ips
+            done += 1
+            filtered = ips if include_private_ips else [ip for ip in ips if is_public_ip(ip)]
+            if filtered:
+                live[host] = filtered
+            if done % 250 == 0 or done == total:
+                elapsed = max(0.01, time.time() - t0)
+                print(f"[dns] {done}/{total} checked ({len(live)} live, {done/elapsed:.0f}/s)...", file=sys.stderr)
     return dict(sorted(live.items()))
+
+
+def map_nmap_service_to_pqscout_proto(svc: NmapServiceInfo) -> str | None:
+    """Mirror pqscout's nmap service -> protocol mapping for virtual-host target expansion."""
+    if svc.protocol == "udp":
+        if svc.name in ("isakmp", "ike", "ikev2"):
+            return "ike"
+        if svc.name in ("nat-t-ike", "ipsec-nat-t", "ike-natt"):
+            return "ike-natt"
+        if svc.name in ("quic", "http3", "h3"):
+            return "quic"
+        if svc.name == "dtls":
+            return "dtls"
+        if svc.name == "openvpn":
+            return "openvpn"
+        return {500: "ike", 4500: "ike-natt", 1194: "openvpn"}.get(svc.port)
+
+    # TCP
+    if svc.tunnel == "ssl":
+        return "tls"
+    if svc.name in ("https", "https-alt", "smtps", "imaps", "pop3s", "ldapssl", "ldaps", "ftps"):
+        return "tls"
+    if svc.name in ("smtp", "submission"):
+        return "smtp"
+    if svc.name in ("imap", "pop3", "ldap", "ftp", "ssh"):
+        return svc.name
+    if svc.name == "openvpn":
+        return "openvpn-tcp"
+    if not svc.name:
+        return {
+            21: "ftp", 22: "ssh", 25: "smtp", 110: "pop3", 143: "imap",
+            389: "ldap", 587: "smtp",
+            443: "tls", 465: "tls", 636: "tls", 990: "tls", 993: "tls", 995: "tls", 8443: "tls",
+        }.get(svc.port)
+    return None
+
+
+def _fmt_hostport(host: str, port: int) -> str:
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]:{port}"
+    return f"{host}:{port}"
+
+
+def build_targets_from_nmap_and_dns(
+    nmap_services: dict[tuple[str, int, str], NmapServiceInfo],
+    live_map: dict[str, list[str]],
+    probe_quic: bool = True,
+) -> list[str]:
+    """
+    Expand open (ip, port, proto) services discovered by unique-IP nmap back onto all live
+    virtual hostnames mapped to each IP, preserving exact SNI while deduplicating SSH/IKE per IP.
+    """
+    ip_to_hosts: dict[str, list[str]] = {}
+    for host, ips in live_map.items():
+        for ip in ips:
+            ip_to_hosts.setdefault(ip, []).append(host)
+
+    targets: set[str] = set()
+    for (addr, port, _net), svc in nmap_services.items():
+        # Only process IP keys from nmap_services so we don't duplicate entries.
+        try:
+            ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        proto = map_nmap_service_to_pqscout_proto(svc)
+        if not proto:
+            continue
+
+        hp = _fmt_hostport(addr, port)
+        if proto in ("ssh", "ike", "ike-natt"):
+            targets.add(f"{proto}://{hp}")
+            continue
+
+        hosts = sorted(set(ip_to_hosts.get(addr, [])))
+        if not hosts:
+            targets.add(f"{proto}://{hp}")
+            continue
+
+        for h in hosts:
+            targets.add(f"{proto}://{hp}?sni={h}")
+            if probe_quic and proto == "tls" and port == 443:
+                targets.add(f"quic://{h}:443")
+
+    return sorted(targets)
 
 
 # ---------------------------------------------------------------------------
@@ -300,6 +462,7 @@ def run_nmap(
         "--max-retries", "1",
         "--min-parallelism", "64",
         "--host-timeout", "30s",
+        "--stats-every", "15s",
         "-sV",
         "--version-light",
         "--open",
@@ -406,8 +569,8 @@ def find_pqscout(explicit: str) -> str:
 
 def run_pqscout(
     pqscout_bin: str,
-    nmap_xml: Path,
-    extra_targets_file: Path | None,
+    nmap_xml: Path | None,
+    targets_file: Path | None,
     json_out: Path,
     md_out: Path,
     policy: str,
@@ -419,7 +582,6 @@ def run_pqscout(
 ) -> int:
     cmd = [
         pqscout_bin,
-        "--nmap-xml", str(nmap_xml),
         "--policy", policy,
         "--concurrency", str(concurrency),
         "--timeout", timeout,
@@ -427,8 +589,10 @@ def run_pqscout(
         "--json-out", str(json_out),
         "--md-out", str(md_out),
     ]
-    if extra_targets_file and extra_targets_file.exists() and extra_targets_file.stat().st_size > 0:
-        cmd.extend(["--targets", str(extra_targets_file)])
+    if nmap_xml and nmap_xml.exists():
+        cmd.extend(["--nmap-xml", str(nmap_xml)])
+    if targets_file and targets_file.exists() and targets_file.stat().st_size > 0:
+        cmd.extend(["--targets", str(targets_file)])
     if policy_file:
         cmd.extend(["--policy-file", policy_file])
     if ca_bundle:
@@ -1009,6 +1173,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--timeout", default="4s", help="pqscout per-probe timeout (default: 4s)")
     ap.add_argument("--per-host-delay", default="15ms", help="pqscout per-IP probe delay (default: 15ms)")
     ap.add_argument("--max-hosts", type=int, default=0, help="Optional cap on resolved hosts passed to nmap (0 = unlimited)")
+    ap.add_argument("--include-private-ips", action="store_true", help="Include RFC1918/private/loopback IPs (skipped by default for external perimeter scans)")
     ap.add_argument("--include-udp", action="store_true", help="Also scan UDP 443,500,1194,4500 in nmap (requires root)")
     ap.add_argument("--no-quic", action="store_true", help="Do not automatically probe quic://<host> for open HTTPS/443 endpoints")
     ap.add_argument("--skip-http-fingerprint", action="store_true", help="Skip non-intrusive HTTPS HEAD / platform fingerprinting")
@@ -1032,8 +1197,9 @@ def main(argv: list[str] | None = None) -> int:
 
     ct_hosts_path = out_dir / "ct-hosts.txt"
     live_hosts_path = out_dir / "live-hosts.txt"
+    unique_ips_path = out_dir / "unique-ips.txt"
     nmap_xml_path = Path(args.nmap_xml) if args.nmap_xml else (out_dir / "nmap.xml")
-    quic_targets_path = out_dir / "quic-targets.txt"
+    pqscout_targets_path = out_dir / "pqscout-targets.txt"
     pqscout_json_path = Path(args.pqscout_json) if args.pqscout_json else (out_dir / "pqscout.json")
     pqscout_md_path = out_dir / "pqscout.md"
     remediation_json_path = out_dir / "remediation.json"
@@ -1042,7 +1208,7 @@ def main(argv: list[str] | None = None) -> int:
     ct_hosts: list[str] = []
     live_map: dict[str, list[str]] = {}
 
-    # Step 1: Certificate Transparency discovery & DNS filtering (unless reusing nmap XML / pqscout JSON).
+    # Step 1: Certificate Transparency discovery & bulk DNS filtering (unless reusing nmap XML / pqscout JSON).
     if not args.nmap_xml and not args.pqscout_json:
         if args.ct_file:
             print(f"[ct] loading hosts from {args.ct_file}...", file=sys.stderr)
@@ -1056,21 +1222,34 @@ def main(argv: list[str] | None = None) -> int:
             print("[ct] no valid hostnames found; exiting.", file=sys.stderr)
             return 1
 
-        print(f"[dns] resolving {len(ct_hosts)} hostname(s)...", file=sys.stderr)
-        live_map = filter_live_hosts(ct_hosts)
+        live_map = filter_live_hosts(
+            ct_hosts,
+            hosts_file=ct_hosts_path,
+            include_private_ips=args.include_private_ips,
+        )
         live_list = list(live_map.keys())
         if args.max_hosts > 0 and len(live_list) > args.max_hosts:
             print(f"[dns] capping live hosts from {len(live_list)} to --max-hosts {args.max_hosts}", file=sys.stderr)
             live_list = live_list[: args.max_hosts]
+            live_map = {h: live_map[h] for h in live_list}
         live_hosts_path.write_text("\n".join(live_list) + ("\n" if live_list else ""), encoding="utf-8")
-        print(f"[dns] {len(live_list)} live host(s) -> {live_hosts_path}", file=sys.stderr)
 
-        if not live_list:
-            print("[dns] no resolvable hosts found; exiting.", file=sys.stderr)
+        # Deduplicate to unique IPv4 addresses for nmap (nmap cannot mix IPv4 & IPv6 in one -iL scan).
+        unique_ips = sorted({ip for ips in live_map.values() for ip in ips if ":" not in ip})
+        if not unique_ips:
+            unique_ips = sorted({ip for ips in live_map.values() for ip in ips})
+        unique_ips_path.write_text("\n".join(unique_ips) + ("\n" if unique_ips else ""), encoding="utf-8")
+        print(
+            f"[dns] {len(live_list)} live host(s) across {len(unique_ips)} unique IP(s) -> {live_hosts_path}, {unique_ips_path}",
+            file=sys.stderr,
+        )
+
+        if not unique_ips:
+            print("[dns] no resolvable public IPs found; exiting.", file=sys.stderr)
             return 1
 
-        # Step 2: Targeted nmap scan strictly on PQC-relevant ports.
-        run_nmap(live_hosts_path, nmap_xml_path, include_udp=args.include_udp)
+        # Step 2: Targeted nmap scan strictly on unique IPs and PQC-relevant ports.
+        run_nmap(unique_ips_path, nmap_xml_path, include_udp=args.include_udp)
 
     # Parse nmap XML service metadata (if available).
     nmap_services: dict[tuple[str, int, str], NmapServiceInfo] = {}
@@ -1079,30 +1258,51 @@ def main(argv: list[str] | None = None) -> int:
         nmap_services, https_candidates = parse_nmap_services(nmap_xml_path)
         print(f"[nmap] parsed {len(nmap_services)} service entries from {nmap_xml_path}", file=sys.stderr)
 
-    # Step 3: Run pqscout on nmap XML (+ optional QUIC targets for HTTPS/443 hosts).
+    # Step 3: Run pqscout on expanded virtual-host targets (or directly on external --nmap-xml).
     if not args.pqscout_json:
         pqscout_bin = find_pqscout(args.pqscout)
-        extra_targets: Path | None = None
-        if not args.no_quic and https_candidates:
-            quic_lines = sorted({f"quic://{h}:{p}" for h, p, _ in https_candidates if p == 443})
-            if quic_lines:
-                quic_targets_path.write_text("\n".join(quic_lines) + "\n", encoding="utf-8")
-                extra_targets = quic_targets_path
-                print(f"[pqscout] queued {len(quic_lines)} QUIC/HTTP3 target(s) alongside nmap XML", file=sys.stderr)
+        if live_map:
+            expanded = build_targets_from_nmap_and_dns(nmap_services, live_map, probe_quic=not args.no_quic)
+            if not expanded:
+                print("[pqscout] no open PQC-relevant ports found in nmap results; exiting.", file=sys.stderr)
+                return 0
+            pqscout_targets_path.write_text("\n".join(expanded) + "\n", encoding="utf-8")
+            print(f"[pqscout] expanded {len(expanded)} endpoint target(s) -> {pqscout_targets_path}", file=sys.stderr)
+            run_pqscout(
+                pqscout_bin=pqscout_bin,
+                nmap_xml=None,
+                targets_file=pqscout_targets_path,
+                json_out=pqscout_json_path,
+                md_out=pqscout_md_path,
+                policy=args.policy,
+                policy_file=args.policy_file,
+                ca_bundle=args.ca_bundle,
+                concurrency=args.concurrency,
+                timeout=args.timeout,
+                per_host_delay=args.per_host_delay,
+            )
+        else:
+            extra_targets: Path | None = None
+            if not args.no_quic and https_candidates:
+                quic_lines = sorted({f"quic://{h}:{p}" for h, p, _ in https_candidates if p == 443})
+                if quic_lines:
+                    pqscout_targets_path.write_text("\n".join(quic_lines) + "\n", encoding="utf-8")
+                    extra_targets = pqscout_targets_path
+                    print(f"[pqscout] queued {len(quic_lines)} QUIC/HTTP3 target(s) alongside nmap XML", file=sys.stderr)
 
-        run_pqscout(
-            pqscout_bin=pqscout_bin,
-            nmap_xml=nmap_xml_path,
-            extra_targets_file=extra_targets,
-            json_out=pqscout_json_path,
-            md_out=pqscout_md_path,
-            policy=args.policy,
-            policy_file=args.policy_file,
-            ca_bundle=args.ca_bundle,
-            concurrency=args.concurrency,
-            timeout=args.timeout,
-            per_host_delay=args.per_host_delay,
-        )
+            run_pqscout(
+                pqscout_bin=pqscout_bin,
+                nmap_xml=nmap_xml_path,
+                targets_file=extra_targets,
+                json_out=pqscout_json_path,
+                md_out=pqscout_md_path,
+                policy=args.policy,
+                policy_file=args.policy_file,
+                ca_bundle=args.ca_bundle,
+                concurrency=args.concurrency,
+                timeout=args.timeout,
+                per_host_delay=args.per_host_delay,
+            )
 
     # Step 4: Load pqscout.json & fingerprint platforms concurrently.
     report = json.loads(pqscout_json_path.read_text(encoding="utf-8"))

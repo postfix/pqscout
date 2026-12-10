@@ -242,6 +242,36 @@ class TestPerimeterAssess(unittest.TestCase):
             self.assertEqual(rem_json["endpoints"][0]["remediation"]["priority"], "P0-Critical")
             self.assertEqual(rem_json["endpoints"][1]["platform"]["platform"], "OpenSSH")
 
+    def test_dnsx_parser_and_unique_ip_target_expansion(self) -> None:
+        raw_dnsx = "\n".join([
+            json.dumps({"host": "a.example.com", "a": ["93.184.216.34", "10.0.0.5"]}),
+            json.dumps({"host": "b.example.com", "a": ["93.184.216.34"]}),
+            json.dumps({"host": "internal.example.com", "a": ["192.168.1.10"]}),
+            json.dumps({"host": "v6.example.com", "aaaa": ["2606:4700:10::1"]}),
+        ])
+        live = MOD.parse_dnsx_jsonl(raw_dnsx, include_private_ips=False)
+        self.assertEqual(live, {
+            "a.example.com": ["93.184.216.34"],
+            "b.example.com": ["93.184.216.34"],
+            "v6.example.com": ["2606:4700:10::1"],
+        })
+
+        nmap_svcs = {
+            ("93.184.216.34", 443, "tcp"): MOD.NmapServiceInfo("tcp", 443, "https", "nginx", "1.27", tunnel="ssl"),
+            ("93.184.216.34", 22, "tcp"): MOD.NmapServiceInfo("tcp", 22, "ssh", "OpenSSH", "9.6"),
+            ("2606:4700:10::1", 443, "tcp"): MOD.NmapServiceInfo("tcp", 443, "https", "Cloudflare"),
+        }
+        targets = MOD.build_targets_from_nmap_and_dns(nmap_svcs, live, probe_quic=True)
+        self.assertEqual(targets, [
+            "quic://a.example.com:443",
+            "quic://b.example.com:443",
+            "quic://v6.example.com:443",
+            "ssh://93.184.216.34:22",
+            "tls://93.184.216.34:443?sni=a.example.com",
+            "tls://93.184.216.34:443?sni=b.example.com",
+            "tls://[2606:4700:10::1]:443?sni=v6.example.com",
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()
