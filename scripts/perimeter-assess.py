@@ -329,8 +329,8 @@ def filter_live_hosts(
         print(f"[dns] resolving {len(hosts)} hostname(s) via dnsx ({dnsx_bin})...", file=sys.stderr)
         t0 = time.time()
         res = subprocess.run(
-            [dnsx_bin, "-l", str(hosts_file), "-a", "-aaaa", "-resp", "-json", "-silent", "-t", "200"],
-            capture_output=True,
+            [dnsx_bin, "-l", str(hosts_file), "-a", "-resp", "-json", "-silent", "-stats", "-t", "200"],
+            stdout=subprocess.PIPE,
             text=True,
             check=False,
         )
