@@ -83,7 +83,7 @@ class RemediationAdvice:
 
 
 def parse_ct_entries(raw_text: str, root_domain: str) -> list[str]:
-    """Extract normalized, deduplicated FQDNs belonging to root_domain from crt.sh, certspotter, CSV, or text."""
+    """Extract normalized, deduplicated FQDNs belonging to root_domain from CT/passive JSON, CSV, HTML, or text."""
     root = root_domain.strip().lower().rstrip(".")
     found: set[str] = set()
 
@@ -104,6 +104,17 @@ def parse_ct_entries(raw_text: str, root_domain: str) -> list[str]:
     if stripped.startswith("[") or stripped.startswith("{"):
         data = json.loads(stripped)
         if isinstance(data, dict):
+            # Handle urlscan.io {"results": [{"page": {"domain": ...}}]}
+            results = data.get("results")
+            if isinstance(results, list):
+                for item in results:
+                    if isinstance(item, dict):
+                        page = item.get("page")
+                        if isinstance(page, dict) and isinstance(page.get("domain"), str):
+                            consider(page["domain"])
+                        task = item.get("task")
+                        if isinstance(task, dict) and isinstance(task.get("domain"), str):
+                            consider(task["domain"])
             data = [data]
         for entry in data:
             if not isinstance(entry, dict):
@@ -117,13 +128,28 @@ def parse_ct_entries(raw_text: str, root_domain: str) -> list[str]:
                 for name in dns_names:
                     if isinstance(name, str):
                         consider(name)
+    elif "<html" in stripped.lower() or "<td" in stripped.lower():
+        # Extract FQDNs from HTML tables (e.g., rapiddns)
+        pat = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+" + re.escape(root), re.IGNORECASE)
+        for m in pat.findall(stripped):
+            consider(m)
     else:
         consider(stripped)
 
     return sorted(found)
 
 
-def _http_get_text(url: str, timeout: float = 20.0) -> str:
+def find_subfinder() -> str | None:
+    found = shutil.which("subfinder")
+    if found:
+        return found
+    go_bin = Path.home() / "go" / "bin" / "subfinder"
+    if go_bin.is_file() and os.access(go_bin, os.X_OK):
+        return str(go_bin)
+    return None
+
+
+def _http_get_text(url: str, timeout: float = 25.0) -> str:
     req = urllib.request.Request(
         url,
         headers={
@@ -135,62 +161,91 @@ def _http_get_text(url: str, timeout: float = 20.0) -> str:
         return resp.read().decode("utf-8", errors="replace")
 
 
-def _query_ct_provider(name: str, domain: str, timeout: float = 20.0) -> list[str]:
+def _query_ct_provider(name: str, domain: str, timeout: float = 25.0) -> list[str]:
     q_dom = urllib.parse.quote(domain)
+    if name == "subfinder":
+        sf = find_subfinder()
+        if not sf:
+            raise RuntimeError("subfinder not installed (install via: go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest)")
+        res = subprocess.run([sf, "-d", domain, "-silent"], capture_output=True, text=True, timeout=max(60, int(timeout * 3)), check=False)
+        if res.returncode != 0 and not res.stdout.strip():
+            raise RuntimeError(f"subfinder exited {res.returncode}: {res.stderr.strip()}")
+        return parse_ct_entries(res.stdout, domain)
     if name == "certspotter":
         url = f"https://api.certspotter.com/v1/issuances?domain={q_dom}&include_subdomains=true&expand=dns_names"
         return parse_ct_entries(_http_get_text(url, timeout=timeout), domain)
     if name == "crtsh":
         q = urllib.parse.quote(f"%.{domain}")
-        url = f"https://crt.sh/?q={q}&output=json&deduplicate=Y"
-        last_err: Exception | None = None
-        for attempt in range(1, 3):
-            try:
-                return parse_ct_entries(_http_get_text(url, timeout=timeout), domain)
-            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-                last_err = exc
-                if attempt < 2:
-                    print(f"[ct] crt.sh attempt {attempt}/2 failed ({exc}); retrying in 2s...", file=sys.stderr)
-                    time.sleep(2)
-        raise RuntimeError(f"crt.sh failed: {last_err}")
+        url = f"https://crt.sh/?q={q}&output=json&exclude=expired&deduplicate=Y"
+        return parse_ct_entries(_http_get_text(url, timeout=max(30.0, timeout)), domain)
+    if name == "urlscan":
+        url = f"https://urlscan.io/api/v1/search/?q=domain:{q_dom}&size=10000"
+        return parse_ct_entries(_http_get_text(url, timeout=timeout), domain)
+    if name == "rapiddns":
+        url = f"https://rapiddns.io/subdomain/{q_dom}?full=1"
+        return parse_ct_entries(_http_get_text(url, timeout=timeout), domain)
     if name == "hackertarget":
         url = f"https://api.hackertarget.com/hostsearch/?q={q_dom}"
         return parse_ct_entries(_http_get_text(url, timeout=timeout), domain)
     raise ValueError(f"unknown CT source: {name}")
 
 
-def fetch_ct_subdomains(domain: str, source: str = "auto", timeout: float = 20.0) -> list[str]:
+def fetch_ct_subdomains(domain: str, source: str = "auto", timeout: float = 25.0) -> list[str]:
     """
-    Fetch subdomains from Certificate Transparency / passive sources with automatic fallback.
-    - auto: tries certspotter -> crt.sh (deduplicate=Y) -> hackertarget, stopping at first non-empty source.
-    - all: queries all three sources and merges unique hostnames.
-    Always includes the apex domain if valid so temporary CT outages never block scanning.
+    Fetch subdomains from passive CT & DNS sources.
+    - auto: uses subfinder (if installed) for full multi-source CT/DNS coverage; otherwise queries
+      certspotter + crt.sh (exclude=expired) + urlscan + rapiddns + hackertarget in parallel and merges all results.
+    - all: queries subfinder (if installed) plus all built-in HTTP CT/passive providers in parallel and merges.
+    Always includes the apex domain if valid.
     """
-    providers = {
-        "auto": ["certspotter", "crtsh", "hackertarget"],
-        "all": ["certspotter", "crtsh", "hackertarget"],
-        "certspotter": ["certspotter"],
-        "crtsh": ["crtsh"],
-        "hackertarget": ["hackertarget"],
-    }[source]
+    http_providers = ["certspotter", "crtsh", "urlscan", "rapiddns", "hackertarget"]
+    if source == "auto":
+        if find_subfinder():
+            providers = ["subfinder"]
+        else:
+            print("[ct] tip: install subfinder for highest enterprise CT/passive coverage; querying built-in sources in parallel...", file=sys.stderr)
+            providers = http_providers
+    elif source == "all":
+        providers = (["subfinder"] if find_subfinder() else []) + http_providers
+    else:
+        providers = [source]
 
     merged: set[str] = set()
     succeeded = False
     errors_seen: list[str] = []
 
-    for prov in providers:
+    def run_one(prov: str) -> tuple[str, list[str] | None, str | None]:
         try:
             print(f"[ct] querying {prov} for {domain}...", file=sys.stderr)
             hosts = _query_ct_provider(prov, domain, timeout=timeout)
-            print(f"[ct] {prov} returned {len(hosts)} hostname(s)", file=sys.stderr)
-            merged.update(hosts)
-            if hosts:
-                succeeded = True
-                if source == "auto":
-                    break
+            return prov, hosts, None
         except Exception as exc:
-            errors_seen.append(f"{prov}: {exc}")
-            print(f"[ct] {prov} unavailable ({exc}); falling back...", file=sys.stderr)
+            return prov, None, str(exc)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(providers)) as pool:
+        for prov, hosts, err in pool.map(run_one, providers):
+            if err is not None:
+                errors_seen.append(f"{prov}: {err}")
+                print(f"[ct] {prov} unavailable ({err})", file=sys.stderr)
+            elif hosts is not None:
+                print(f"[ct] {prov} returned {len(hosts)} hostname(s)", file=sys.stderr)
+                merged.update(hosts)
+                if hosts:
+                    succeeded = True
+
+    # If auto used subfinder and subfinder failed, fall back to built-in parallel HTTP sources.
+    if source == "auto" and providers == ["subfinder"] and not succeeded:
+        print("[ct] subfinder failed; falling back to built-in CT/passive HTTP sources in parallel...", file=sys.stderr)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(http_providers)) as pool:
+            for prov, hosts, err in pool.map(run_one, http_providers):
+                if err is not None:
+                    errors_seen.append(f"{prov}: {err}")
+                    print(f"[ct] {prov} unavailable ({err})", file=sys.stderr)
+                elif hosts is not None:
+                    print(f"[ct] {prov} returned {len(hosts)} hostname(s)", file=sys.stderr)
+                    merged.update(hosts)
+                    if hosts:
+                        succeeded = True
 
     root = domain.strip().lower().rstrip(".")
     if HOSTNAME_RE.match(root):
@@ -214,7 +269,7 @@ def resolve_host(host: str) -> tuple[str, list[str]]:
         return host, []
 
 
-def filter_live_hosts(hosts: list[str], workers: int = 32) -> dict[str, list[str]]:
+def filter_live_hosts(hosts: list[str], workers: int = 128) -> dict[str, list[str]]:
     """Concurrently resolve hosts and return {host: [ips]} for resolvable hosts."""
     live: dict[str, list[str]] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
@@ -243,6 +298,7 @@ def run_nmap(
         "-Pn",
         "-T4",
         "--max-retries", "1",
+        "--min-parallelism", "64",
         "--host-timeout", "30s",
         "-sV",
         "--version-light",
@@ -952,15 +1008,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--concurrency", type=int, default=64, help="pqscout concurrency (default: 64)")
     ap.add_argument("--timeout", default="4s", help="pqscout per-probe timeout (default: 4s)")
     ap.add_argument("--per-host-delay", default="15ms", help="pqscout per-IP probe delay (default: 15ms)")
-    ap.add_argument("--max-hosts", type=int, default=500, help="Max resolved hosts to pass to nmap (default: 500)")
+    ap.add_argument("--max-hosts", type=int, default=0, help="Optional cap on resolved hosts passed to nmap (0 = unlimited)")
     ap.add_argument("--include-udp", action="store_true", help="Also scan UDP 443,500,1194,4500 in nmap (requires root)")
     ap.add_argument("--no-quic", action="store_true", help="Do not automatically probe quic://<host> for open HTTPS/443 endpoints")
     ap.add_argument("--skip-http-fingerprint", action="store_true", help="Skip non-intrusive HTTPS HEAD / platform fingerprinting")
     ap.add_argument(
         "--ct-source",
         default="auto",
-        choices=["auto", "certspotter", "crtsh", "hackertarget", "all"],
-        help="CT discovery source (default: auto -> certspotter, crt.sh, hackertarget fallback)",
+        choices=["auto", "subfinder", "certspotter", "crtsh", "urlscan", "rapiddns", "hackertarget", "all"],
+        help="Subdomain/CT discovery source (default: auto -> subfinder if installed, else parallel HTTP CT/passive merge)",
     )
     ap.add_argument("--ct-file", default="", help="Use local crt.sh/certspotter JSON or newline host list instead of live CT queries")
     ap.add_argument("--nmap-xml", default="", help="Reuse existing nmap -oX XML file instead of running nmap")
@@ -1003,7 +1059,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[dns] resolving {len(ct_hosts)} hostname(s)...", file=sys.stderr)
         live_map = filter_live_hosts(ct_hosts)
         live_list = list(live_map.keys())
-        if len(live_list) > args.max_hosts:
+        if args.max_hosts > 0 and len(live_list) > args.max_hosts:
             print(f"[dns] capping live hosts from {len(live_list)} to --max-hosts {args.max_hosts}", file=sys.stderr)
             live_list = live_list[: args.max_hosts]
         live_hosts_path.write_text("\n".join(live_list) + ("\n" if live_list else ""), encoding="utf-8")

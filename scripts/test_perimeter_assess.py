@@ -34,6 +34,12 @@ class TestPerimeterAssess(unittest.TestCase):
         ht_csv = "www.example.com,93.184.216.34\napi.example.com,93.184.216.35\nother.com,1.2.3.4\n"
         self.assertEqual(MOD.parse_ct_entries(ht_csv, "example.com"), ["api.example.com", "www.example.com"])
 
+        urlscan_json = json.dumps({"results": [{"page": {"domain": "edge.example.com"}, "task": {"domain": "other.org"}}]})
+        self.assertEqual(MOD.parse_ct_entries(urlscan_json, "example.com"), ["edge.example.com"])
+
+        rapiddns_html = "<html><body><td>portal.example.com</td><td>vpn.example.com</td></body></html>"
+        self.assertEqual(MOD.parse_ct_entries(rapiddns_html, "example.com"), ["portal.example.com", "vpn.example.com"])
+
     def test_parse_nmap_services(self) -> None:
         xml_text = """<?xml version="1.0"?>
 <nmaprun>

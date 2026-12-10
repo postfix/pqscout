@@ -208,7 +208,7 @@ pqscout --nmap-xml perimeter.xml --concurrency 64 --json-out nmap-pqc.json
 
 ### 4. Automated CT Discovery + Nmap + Platform Remediation (`scripts/perimeter-assess.py`)
 For full domain-level perimeter assessments, [scripts/perimeter-assess.py](./scripts/perimeter-assess.py) (Python 3.10+ stdlib only, zero pip dependencies) automates the entire pipeline:
-1. Discovers subdomains for a target domain from **Certificate Transparency (`crt.sh`)** and filters to DNS-resolvable live hosts.
+1. Discovers subdomains for a target domain using **`subfinder`** (when installed, covering thousands of hosts across CT and passive sources in seconds) or parallel built-in CT/passive providers (**Cert Spotter**, **`crt.sh`** with `exclude=expired`, **urlscan.io**, **RapidDNS**, **HackerTarget**), then concurrently filters to DNS-resolvable live hosts.
 2. Runs **`nmap -sV --version-light`** strictly on PQC-relevant TCP ports (`21,22,25,110,143,389,443,465,587,636,990,993,995,1194,8443`, plus UDP `443,500,1194,4500` with `--include-udp` when run as root).
 3. Feeds the `nmap` XML (plus automatic `quic://<host>:443` targets) into **`pqscout`**.
 4. Fingerprints the edge/service platform (**Cloudflare WAF/CDN**, **AWS CloudFront/ALB**, **GCP Cloud Load Balancer/Cloud Armor**, **Azure Front Door**, **Akamai**, **Fastly**, **Imperva**, **Nginx**, **Apache**, **HAProxy**, **Envoy**, **Caddy**, **IIS**, **F5 BIG-IP**, **Palo Alto GlobalProtect**, **Cisco AnyConnect/ASA/FTD**, **Fortinet FortiGate**, **Ivanti/Pulse**, **strongSwan**, **OpenVPN**, **OpenSSH**, **Postfix**, **Exim**, **Exchange**, **Dovecot**, **OpenLDAP**, **FTP**).
