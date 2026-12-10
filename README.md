@@ -25,11 +25,26 @@
 ## Installation
 
 ### Prebuilt Binaries (Recommended)
-Download the latest static binary for Linux, macOS, or Windows from [GitHub Releases](https://github.com/postfix/pqscout/releases), verify against `SHA256SUMS.txt`, and unpack:
+Download the latest static binary archive for your OS/architecture and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/postfix/pqscout/releases) (source `.tar.gz` and `.zip` archives are also attached automatically to every release):
 
+**Linux (`amd64` / `arm64`):**
 ```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
 tar -xzf pqscout_v0.1.0_linux_amd64.tar.gz
 ./pqscout --version
+```
+
+**macOS (`arm64` Apple Silicon / `amd64` Intel):**
+```bash
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+tar -xzf pqscout_v0.1.0_darwin_arm64.tar.gz
+./pqscout --version
+```
+
+**Windows (`amd64` / `arm64`, PowerShell):**
+```powershell
+Expand-Archive pqscout_v0.1.0_windows_amd64.zip -DestinationPath .\pqscout
+.\pqscout\pqscout.exe --version
 ```
 
 ### Install with Go (Go 1.26+)
@@ -63,6 +78,9 @@ pqscout --targets perimeter.txt --concurrency 128 --timeout 3s --per-host-delay 
 
 # Import targets directly from an nmap XML scan (TCP + UDP 500/4500)
 pqscout --nmap-xml perimeter.xml --policy nist --json-out nmap-pqc.json
+
+# Scan internal services signed by a corporate CA and fail CI on warnings
+pqscout --targets internal.txt --ca-bundle corp-ca.pem --policy bsi-anssi --fail-on-warn --json-out internal.json
 ```
 
 ### Example Terminal Output
@@ -76,7 +94,58 @@ Endpoint          Protocol  Risk          Risk Summary
 example.com:443   tls       LOW (10/100)  Supports approved PQC key exchange (X25519MLKEM768), protecting TLS 1.3 sessions against harvest-now-decrypt-later attacks. Certificates are valid through 2027-02-21 using classical authentication, and TLS 1.2 remains enabled for legacy clients without PQC protection.
 ```
 
-All detailed cryptographic observations (TLS versions, every accepted cipher suite, every supported classical/PQC named group, full X.509 certificate chain with OIDs and fingerprints, SSH `KEXINIT` + host keys/certs, IKEv2 proposals + ML-KEM/PPK/IKEv1 flags, and split dimension grades) are written to `--json-out` or `--format json`.
+### Example JSON Output & `jq` Queries
+Full cryptographic observations (TLS versions, every accepted cipher suite, classical & PQC named groups, X.509 certificate chains/OIDs/fingerprints, SSH `KEXINIT`/host keys/certs, IPsec IKEv2/IKEv1 proposals & ML-KEM/PPK flags, and split policy grades) are emitted via `--format json` or `--json-out`:
+
+```json
+{
+  "schema_version": "1.0",
+  "scan_metadata": {
+    "tool_version": "v0.1.0",
+    "policy_name": "nist",
+    "policy_base": "nist",
+    "targets_total": 1
+  },
+  "summary": {
+    "total": 1,
+    "errored": 0,
+    "truncated": 0,
+    "risk": { "critical": 0, "high": 0, "medium": 0, "low": 1, "unknown": 0 },
+    "overall": { "pass": 1, "warn": 0, "fail": 0, "unknown": 0 }
+  },
+  "endpoints": [
+    {
+      "target": { "host": "example.com", "port": 443, "protocol": "tls", "sni": "example.com" },
+      "resolved_ip": "93.184.216.34",
+      "tls": {
+        "negotiated_version": "TLS 1.3",
+        "negotiated_group": "X25519MLKEM768",
+        "pqc_kex_preferred": true,
+        "accepted_versions": ["TLS 1.3", "TLS 1.2"],
+        "accepted_ciphers": [ "..." ],
+        "supported_groups": [ "..." ],
+        "cert_chain": [ "..." ]
+      },
+      "grade": {
+        "overall": "pass",
+        "risk": {
+          "score": 10,
+          "level": "low",
+          "summary": "Supports approved PQC key exchange (X25519MLKEM768)..."
+        },
+        "kex_hndl": { "status": "pass" },
+        "auth_lifetime": { "status": "pass" },
+        "classical_hygiene": { "status": "pass" }
+      }
+    }
+  ]
+}
+```
+
+Filter high/critical findings from a large scan with `jq`:
+```bash
+jq -r '.endpoints[] | select(.grade.risk.level == "critical" or .grade.risk.level == "high") | "\(.target.protocol)://\(.target.host):\(.target.port)\t\(.grade.risk.level) (\(.grade.risk.score))\t\(.grade.risk.summary)"' perimeter.json
+```
 
 ---
 
@@ -124,6 +193,12 @@ ike-natt://vpn.example.com:4500
 ### 3. Nmap XML Import (`--nmap-xml`)
 Imports open TCP services (`https`, `https-alt`, `tunnel="ssl"`, `smtps`, `imaps`, `pop3s`, `ldaps`, `ftps`, `smtp`, `submission`, `imap`, `pop3`, `ldap`, `ftp`, `ssh`) and open UDP IPsec ports (`500/isakmp`, `4500/nat-t-ike`) from `nmap -oX` files (up to `64 MiB`), automatically deriving SNI from `<hostname type="user">` or PTR records for TLS-family ports.
 
+Example `nmap` discovery command:
+```bash
+nmap -sS -sU -sV -p T:21,22,25,110,143,389,443,465,587,636,990,993,995,8443,U:500,4500 -oX perimeter.xml -iL hosts.txt
+pqscout --nmap-xml perimeter.xml --concurrency 64 --json-out nmap-pqc.json
+```
+
 ---
 
 ## Custom Policy Override (`--policy-file`)
@@ -132,17 +207,38 @@ Supply a YAML 1.2 or JSON file (`1 MiB` max; unknown fields are rejected strictl
 
 ```yaml
 name: corp-2029
-base: nist
+base: nist                        # nist | cnsa2 | bsi-anssi
 kex:
   approved_tls_groups: ["X25519MLKEM768", "SecP384r1MLKEM1024"]
+  approved_ssh_kex: ["mlkem768x25519-sha256", "mlkem1024nistp384-sha384"]
   approved_ike_pqc: ["ML-KEM-768", "ML-KEM-1024"]
-  require_hybrid: true
+  warn_only_tls_groups: ["MLKEM512"]
+  warn_only_ike_pqc: ["ML-KEM-512"]
+  allow_ike_ppk_warn: true        # false treats RFC 8784 PPK without ML-KEM as fail
+  require_hybrid: true            # true rejects standalone non-hybrid PQC groups
+  warn_on_classical_preference: true
 auth_lifetime:
-  warn_expiry_after: "2028-12-31"
+  min_rsa_bits: 2048
+  warn_rsa_bits: 3072
+  min_ecc_bits: 256
+  allow_eddsa: true
+  warn_expiry_after: "2028-12-31" # YYYY-MM-DD (UTC end-of-day)
   fail_expiry_after: "2030-12-31"
   fail_on_untrusted_chain: true
 classical_hygiene:
+  min_tls_version: "TLS 1.2"      # "TLS 1.2" | "TLS 1.3"
+  allowed_tls13_ciphers: []       # e.g. ["TLS_AES_256_GCM_SHA384"]
+  warn_missing_tls13: true
+  tls12_cbc_policy: "cbc_only"    # "cbc_only" | "any" | "ignore"
+  warn_tls_rsa_kex: false
+  fail_ssh_kex: ["*-sha1*", "diffie-hellman-group1-*"]
+  allowed_ssh_ciphers: []
+  fail_ssh_ciphers: ["arcfour*", "3des-cbc", "blowfish-cbc", "cast128-cbc", "none"]
+  warn_ssh_ciphers: ["aes*-cbc"]
+  allowed_ssh_macs: []
+  fail_ssh_macs: ["hmac-md5*", "hmac-sha1*", "umac-64*", "none"]
   fail_ikev1: true
+  allowed_ike_encryptions: []     # e.g. ["AES-256-GCM-16"]
 ```
 
 ---
