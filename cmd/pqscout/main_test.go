@@ -1344,3 +1344,117 @@ func TestE2EHTMLOutputAndFormatHTML(t *testing.T) {
 		}
 	}
 }
+
+func TestE2EMultiTargetProgressAndDNSServers(t *testing.T) {
+	now := time.Now().UTC()
+	pki := generateTestPKI(t, "a.example.test", now.Add(-time.Hour), now.Add(365*24*time.Hour))
+	port := startLoopbackTLS(t, &tls.Config{
+		Certificates:     []tls.Certificate{pki.leafCert},
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768},
+	})
+
+	dir := t.TempDir()
+	caFile := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(caFile, pki.rootPEM, 0o600); err != nil {
+		t.Fatalf("write ca.pem: %v", err)
+	}
+
+	// Local mock UDP DNS server answering CNAME for a.example.test.
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	dnsDone := make(chan struct{})
+	go func() {
+		defer close(dnsDone)
+		buf := make([]byte, 512)
+		for {
+			n, addr, rErr := pc.ReadFrom(buf)
+			if rErr != nil {
+				return
+			}
+			if n < 17 {
+				continue
+			}
+			off := 12
+			var labels []string
+			for off < n {
+				ln := int(buf[off])
+				off++
+				if ln == 0 || off+ln > n {
+					break
+				}
+				labels = append(labels, string(buf[off:off+ln]))
+				off += ln
+			}
+			if off+4 > n {
+				continue
+			}
+			qtype := binary.BigEndian.Uint16(buf[off : off+2])
+			qEnd := off + 4
+			qname := strings.ToLower(strings.Join(labels, "."))
+
+			resp := make([]byte, 0, 128)
+			resp = append(resp, buf[0], buf[1])
+			if qtype == 5 && qname == "a.example.test" {
+				var rdata []byte
+				for _, lbl := range []string{"uuid-1", "cfargotunnel", "com"} {
+					rdata = append(rdata, byte(len(lbl)))
+					rdata = append(rdata, lbl...)
+				}
+				rdata = append(rdata, 0)
+				resp = append(resp, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00)
+				resp = append(resp, buf[12:qEnd]...)
+				resp = append(resp, 0xc0, 0x0c, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c)
+				resp = binary.BigEndian.AppendUint16(resp, uint16(len(rdata)))
+				resp = append(resp, rdata...)
+			} else {
+				resp = append(resp, 0x81, 0x83, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+				resp = append(resp, buf[12:qEnd]...)
+			}
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = pc.Close()
+		<-dnsDone
+	})
+
+	origCNAME := cloudDetectCNAME
+	cloudDetectCNAME = true
+	t.Cleanup(func() { cloudDetectCNAME = origCNAME })
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{
+		"--ca-bundle", caFile,
+		"--per-host-delay", "0s",
+		"--dns-servers", pc.LocalAddr().String(),
+		"--format", "json",
+		fmt.Sprintf("tls://127.0.0.1:%d?sni=a.example.test", port),
+		fmt.Sprintf("tls://127.0.0.1:%d?sni=b.example.test", port),
+	}, &stdout, &stderr)
+	if code != 0 && code != 1 {
+		t.Fatalf("unexpected exit code = %d; stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+
+	errOut := stderr.String()
+	if !strings.Contains(errOut, "[scan] completed 2/2 endpoints in ") {
+		t.Errorf("stderr missing scan completion progress:\n%s", errOut)
+	}
+	if !strings.Contains(errOut, "[enrich] resolving CNAME for 2 hostname(s)...") {
+		t.Errorf("stderr missing enrich CNAME progress:\n%s", errOut)
+	}
+
+	var rep model.ScanReport
+	if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+		t.Fatalf("json unmarshal: %v", err)
+	}
+	if len(rep.Endpoints) != 2 {
+		t.Fatalf("len(Endpoints) = %d, want 2", len(rep.Endpoints))
+	}
+	if rep.Endpoints[0].CloudProvider != "Cloudflare (Zero Trust Tunnel)" {
+		t.Errorf("Endpoints[0].CloudProvider = %q, want Cloudflare (Zero Trust Tunnel)", rep.Endpoints[0].CloudProvider)
+	}
+}

@@ -1,7 +1,10 @@
 package cloudip
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -9,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/postfix/pqscout/internal/model"
 )
@@ -520,5 +524,224 @@ func TestEnrichEndpointsWithOptions_CNAMEMockPTRAndTLSProbe(t *testing.T) {
 	}
 	if endpoints[5].Server != "nginx/1.24.0" {
 		t.Errorf("endpoints[5].Server = %q, want nginx/1.24.0", endpoints[5].Server)
+	}
+}
+
+func encodeDNSName(name string) []byte {
+	trimmed := strings.TrimSuffix(name, ".")
+	if trimmed == "" {
+		return []byte{0}
+	}
+	var out []byte
+	for _, lbl := range strings.Split(trimmed, ".") {
+		out = append(out, byte(len(lbl)))
+		out = append(out, lbl...)
+	}
+	return append(out, 0)
+}
+
+func startMockCNAMEDNSServer(t *testing.T, cnames map[string]string, ptrs map[string]string) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 512)
+		for {
+			n, addr, err := pc.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n < 17 {
+				continue
+			}
+			off := 12
+			var labels []string
+			for off < n {
+				ln := int(buf[off])
+				off++
+				if ln == 0 {
+					break
+				}
+				if off+ln > n {
+					break
+				}
+				labels = append(labels, string(buf[off:off+ln]))
+				off += ln
+			}
+			if off+4 > n {
+				continue
+			}
+			qtype := binary.BigEndian.Uint16(buf[off : off+2])
+			qEnd := off + 4
+			qname := strings.ToLower(strings.Join(labels, "."))
+
+			resp := make([]byte, 0, 128)
+			resp = append(resp, buf[0], buf[1]) // ID
+
+			var rdata []byte
+			if qtype == 5 {
+				if target, ok := cnames[qname]; ok {
+					rdata = encodeDNSName(target)
+				}
+			} else if qtype == 12 {
+				if target, ok := ptrs[qname]; ok {
+					rdata = encodeDNSName(target)
+				}
+			}
+
+			if rdata == nil {
+				resp = append(resp, 0x81, 0x83, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+				resp = append(resp, buf[12:qEnd]...)
+			} else {
+				resp = append(resp, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00)
+				resp = append(resp, buf[12:qEnd]...)
+				resp = append(resp, 0xc0, 0x0c) // NAME pointer
+				resp = binary.BigEndian.AppendUint16(resp, qtype)
+				resp = append(resp, 0x00, 0x01)             // CLASS IN
+				resp = append(resp, 0x00, 0x00, 0x00, 0x3c) // TTL 60
+				resp = binary.BigEndian.AppendUint16(resp, uint16(len(rdata)))
+				resp = append(resp, rdata...)
+			}
+			_, _ = pc.WriteTo(resp, addr)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = pc.Close()
+		<-done
+	})
+	return pc.LocalAddr().String()
+}
+
+func TestNormalizeDNSServersAndDirectResolver(t *testing.T) {
+	gotDefault := normalizeDNSServers(nil)
+	if len(gotDefault) != 2 || gotDefault[0] != "1.1.1.1:53" || gotDefault[1] != "8.8.8.8:53" {
+		t.Fatalf("normalizeDNSServers(nil) = %v, want [1.1.1.1:53 8.8.8.8:53]", gotDefault)
+	}
+	gotMixed := normalizeDNSServers([]string{"9.9.9.9", "2606:4700:4700::1111", "127.0.0.1:5353", " "})
+	wantMixed := []string{"9.9.9.9:53", "[2606:4700:4700::1111]:53", "127.0.0.1:5353"}
+	if strings.Join(gotMixed, ",") != strings.Join(wantMixed, ",") {
+		t.Fatalf("normalizeDNSServers(mixed) = %v, want %v", gotMixed, wantMixed)
+	}
+
+	// Closed UDP port on loopback to verify cycling on error to live mock server.
+	deadPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket dead: %v", err)
+	}
+	deadAddr := deadPC.LocalAddr().String()
+	_ = deadPC.Close()
+
+	liveAddr := startMockCNAMEDNSServer(t,
+		map[string]string{"app.example.test": "uuid-1.cfargotunnel.com."},
+		map[string]string{"10.100.51.198.in-addr.arpa": "ec2-198-51-100-10.compute-1.amazonaws.com."},
+	)
+
+	d := NewDetector()
+	d.SetDNSServers([]string{deadAddr, liveAddr})
+
+	endpoints := []model.EndpointResult{
+		{Target: model.Target{Host: "app.example.test", Port: 443, Protocol: model.ProtocolSSH}, ResolvedIP: "198.51.100.1"},
+		{Target: model.Target{Host: "198.51.100.10", Port: 443, Protocol: model.ProtocolSSH}, ResolvedIP: "198.51.100.10"},
+	}
+	d.EnrichEndpointsWithOptions(context.Background(), endpoints, EnrichOptions{
+		DoCNAME: true,
+		DoPTR:   true,
+	})
+
+	if endpoints[0].CloudProvider != "Cloudflare (Zero Trust Tunnel)" {
+		t.Errorf("endpoints[0].CloudProvider = %q, want Cloudflare (Zero Trust Tunnel)", endpoints[0].CloudProvider)
+	}
+	if endpoints[1].CloudProvider != "AWS (EC2)" {
+		t.Errorf("endpoints[1].CloudProvider = %q, want AWS (EC2)", endpoints[1].CloudProvider)
+	}
+
+	// EnrichOptions.DNSServers should apply when test hooks are not overridden.
+	d2 := NewDetector()
+	eps2 := []model.EndpointResult{
+		{Target: model.Target{Host: "app.example.test", Port: 443, Protocol: model.ProtocolSSH}, ResolvedIP: "198.51.100.1"},
+	}
+	d2.EnrichEndpointsWithOptions(context.Background(), eps2, EnrichOptions{
+		DoCNAME:    true,
+		DNSServers: []string{liveAddr},
+	})
+	if eps2[0].CloudProvider != "Cloudflare (Zero Trust Tunnel)" {
+		t.Errorf("eps2[0].CloudProvider via EnrichOptions.DNSServers = %q, want Cloudflare (Zero Trust Tunnel)", eps2[0].CloudProvider)
+	}
+
+	// Test hook overrides must remain honored even when EnrichOptions.DNSServers is set.
+	d3 := NewDetector()
+	d3.lookupCNAME = func(_ context.Context, _ string) (string, error) {
+		return "svc.a.run.app.", nil
+	}
+	eps3 := []model.EndpointResult{
+		{Target: model.Target{Host: "hook.example.test", Port: 443, Protocol: model.ProtocolSSH}, ResolvedIP: "198.51.100.2"},
+	}
+	d3.EnrichEndpointsWithOptions(context.Background(), eps3, EnrichOptions{
+		DoCNAME:    true,
+		DNSServers: []string{liveAddr},
+	})
+	if eps3[0].CloudProvider != "GCP (Cloud Run)" {
+		t.Errorf("eps3[0].CloudProvider with hook + DNSServers = %q, want GCP (Cloud Run)", eps3[0].CloudProvider)
+	}
+}
+
+func TestEnrichEndpointsWithOptions_Progress(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(25 * time.Millisecond)
+		w.Header().Set("Server", "nginx/1.25.0")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatalf("Atoi: %v", err)
+	}
+
+	d := NewDetector()
+	d.lookupCNAME = func(_ context.Context, host string) (string, error) {
+		return host + ".", nil
+	}
+	d.lookupPT = func(_ context.Context, _ string) ([]string, error) {
+		return nil, nil
+	}
+
+	endpoints := []model.EndpointResult{
+		{Target: model.Target{Host: "127.0.0.1", Port: port, Protocol: model.ProtocolTLS, SNI: "h1.example.test"}, ResolvedIP: "127.0.0.1"},
+		{Target: model.Target{Host: "127.0.0.1", Port: port, Protocol: model.ProtocolTLS, SNI: "h2.example.test"}, ResolvedIP: "127.0.0.1"},
+		{Target: model.Target{Host: "127.0.0.1", Port: port, Protocol: model.ProtocolTLS, SNI: "h3.example.test"}, ResolvedIP: "127.0.0.1"},
+	}
+
+	var progress bytes.Buffer
+	d.EnrichEndpointsWithOptions(context.Background(), endpoints, EnrichOptions{
+		DoCNAME:          true,
+		DoPTR:            true,
+		DoHTTPProbe:      true,
+		Progress:         &progress,
+		ProgressInterval: 10 * time.Millisecond,
+	})
+
+	out := progress.String()
+	for _, want := range []string{
+		"[enrich] resolving CNAME for 3 hostname(s)...",
+		"[enrich] resolving PTR for 1 IP(s)...",
+		"[enrich] probing HTTP headers for 3 TLS endpoint(s)...",
+		"[enrich] HTTP headers ",
+		"/3 (",
+		"%, ",
+		"/s, ETA ",
+		"[enrich] completed HTTP headers 3/3 in ",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("progress output missing %q:\n%s", want, out)
+		}
 	}
 }

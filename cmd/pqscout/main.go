@@ -186,13 +186,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		model.ProtocolOpenVPNTCP: ovpnProber,
 	}
 
+	dnsServers := parseCommaList(opts.dnsServers)
+	var progressOut io.Writer
+	if opts.domains != "" || len(scanTargets) > 1 {
+		progressOut = stderr
+	}
+
 	cfg := scanner.Config{
 		Concurrency:      opts.concurrency,
 		PerHostDelay:     opts.perHostDelay,
 		ProbeTimeout:     opts.timeout,
 		TargetTimeout:    opts.targetTimeout,
 		MaxProbesPerHost: opts.maxProbesPerHost,
-		DNSServers:       parseCommaList(opts.dnsServers),
+		DNSServers:       dnsServers,
+		Progress:         progressOut,
 	}
 
 	scanStart := time.Now().UTC()
@@ -204,11 +211,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	if !opts.noCloudDetect && len(endpoints) > 0 {
 		detector := cloudip.NewDetector()
+		if len(dnsServers) > 0 {
+			detector.SetDNSServers(dnsServers)
+		}
 		loadCloudFeedsFunc(ctx, detector)
 		detector.EnrichEndpointsWithOptions(ctx, endpoints, cloudip.EnrichOptions{
 			DoPTR:       cloudDetectPTR,
 			DoCNAME:     cloudDetectCNAME,
 			DoHTTPProbe: cloudDetectHTTP && !opts.noHTTPProbe,
+			DNSServers:  dnsServers,
+			Progress:    progressOut,
 		})
 		if ctx.Err() != nil {
 			_, _ = fmt.Fprintf(stderr, "scan cancelled: %v\n", ctx.Err())

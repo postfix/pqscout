@@ -5,26 +5,30 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/postfix/pqscout/internal/model"
 )
 
 const (
-	awsIPRangesURL        = "https://ip-ranges.amazonaws.com/ip-ranges.json"
-	gcpIPRangesURL        = "https://www.gstatic.com/ipranges/cloud.json"
-	googleGoogIPRangesURL = "https://www.gstatic.com/ipranges/goog.json"
-	feedCacheTTL          = 24 * time.Hour
-	maxFeedBytes          = 16 << 20 // 16 MiB
+	awsIPRangesURL          = "https://ip-ranges.amazonaws.com/ip-ranges.json"
+	gcpIPRangesURL          = "https://www.gstatic.com/ipranges/cloud.json"
+	googleGoogIPRangesURL   = "https://www.gstatic.com/ipranges/goog.json"
+	feedCacheTTL            = 24 * time.Hour
+	maxFeedBytes            = 16 << 20 // 16 MiB
+	defaultProgressInterval = 2 * time.Second
 )
 
 type prefixEntry struct {
@@ -37,23 +41,144 @@ type prefixEntry struct {
 // belongs to a known cloud, CDN/WAF, or gateway provider such as Cloudflare, AWS, GCP, Azure,
 // Fastly, or Akamai.
 type Detector struct {
-	mu          sync.RWMutex
-	prefixes    []prefixEntry
-	lookupPT    func(ctx context.Context, addr string) ([]string, error)
-	lookupCNAME func(ctx context.Context, host string) (string, error)
-	httpProbe   func(ctx context.Context, ep model.EndpointResult) (int, http.Header, error)
+	mu              sync.RWMutex
+	prefixes        []prefixEntry
+	lookupPT        func(ctx context.Context, addr string) ([]string, error)
+	lookupCNAME     func(ctx context.Context, host string) (string, error)
+	defaultPTPtr    uintptr
+	defaultCNAMEPtr uintptr
+	httpProbe       func(ctx context.Context, ep model.EndpointResult) (int, http.Header, error)
 }
 
 // NewDetector returns a Detector preloaded with embedded Cloudflare and Fastly CIDRs.
 func NewDetector() *Detector {
+	cnameFn, ptrFn := newDirectDNSLookups(nil)
 	d := &Detector{
-		lookupPT:    net.DefaultResolver.LookupAddr,
-		lookupCNAME: net.DefaultResolver.LookupCNAME,
-		httpProbe:   defaultHTTPProbe,
+		lookupPT:        ptrFn,
+		lookupCNAME:     cnameFn,
+		defaultPTPtr:    reflect.ValueOf(ptrFn).Pointer(),
+		defaultCNAMEPtr: reflect.ValueOf(cnameFn).Pointer(),
+		httpProbe:       defaultHTTPProbe,
 	}
 	d.addCIDRs(cloudflareCIDRs, "Cloudflare", 100)
 	d.addCIDRs(fastlyCIDRs, "Fastly", 100)
 	return d
+}
+
+// SetDNSServers configures the direct UDP DNS servers used for CNAME and PTR lookups.
+func (d *Detector) SetDNSServers(servers []string) {
+	cnameFn, ptrFn := newDirectDNSLookups(servers)
+	d.mu.Lock()
+	d.lookupPT = ptrFn
+	d.lookupCNAME = cnameFn
+	d.defaultPTPtr = reflect.ValueOf(ptrFn).Pointer()
+	d.defaultCNAMEPtr = reflect.ValueOf(cnameFn).Pointer()
+	d.mu.Unlock()
+}
+
+func normalizeDNSServers(servers []string) []string {
+	var out []string
+	for _, raw := range servers {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if _, _, err := net.SplitHostPort(s); err == nil {
+			out = append(out, s)
+			continue
+		}
+		out = append(out, net.JoinHostPort(strings.Trim(s, "[]"), "53"))
+	}
+	if len(out) == 0 {
+		return []string{"1.1.1.1:53", "8.8.8.8:53"}
+	}
+	return out
+}
+
+func newDirectDNSResolver(servers []string) *net.Resolver {
+	normalized := normalizeDNSServers(servers)
+	var rr atomic.Uint64
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 2 * time.Second}
+			start := int(rr.Add(1)-1) % len(normalized)
+			var lastErr error
+			for i := range len(normalized) {
+				srv := normalized[(start+i)%len(normalized)]
+				conn, err := d.DialContext(ctx, network, srv)
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			return nil, lastErr
+		},
+	}
+}
+
+func newDirectDNSLookups(servers []string) (func(context.Context, string) (string, error), func(context.Context, string) ([]string, error)) {
+	normalized := normalizeDNSServers(servers)
+	resolvers := make([]*net.Resolver, len(normalized))
+	for i, srv := range normalized {
+		resolvers[i] = newDirectDNSResolver([]string{srv})
+	}
+
+	perTryCtx := func(ctx context.Context) (context.Context, context.CancelFunc) {
+		perTry := 1500 * time.Millisecond
+		if dl, ok := ctx.Deadline(); ok {
+			rem := time.Until(dl)
+			if rem <= 0 {
+				return context.WithTimeout(ctx, 0)
+			}
+			if len(resolvers) > 1 && rem/2 < perTry {
+				perTry = max(rem/2, 200*time.Millisecond)
+			} else if rem < perTry {
+				perTry = rem
+			}
+		}
+		return context.WithTimeout(ctx, perTry)
+	}
+
+	cnameFn := func(ctx context.Context, host string) (string, error) {
+		return lookupWithFailover(ctx, resolvers, perTryCtx, func(tryCtx context.Context, r *net.Resolver) (string, error) {
+			return r.LookupCNAME(tryCtx, host)
+		})
+	}
+	ptrFn := func(ctx context.Context, addr string) ([]string, error) {
+		return lookupWithFailover(ctx, resolvers, perTryCtx, func(tryCtx context.Context, r *net.Resolver) ([]string, error) {
+			return r.LookupAddr(tryCtx, addr)
+		})
+	}
+
+	return cnameFn, ptrFn
+}
+
+func lookupWithFailover[T any](
+	ctx context.Context,
+	resolvers []*net.Resolver,
+	perTryCtx func(context.Context) (context.Context, context.CancelFunc),
+	fn func(context.Context, *net.Resolver) (T, error),
+) (T, error) {
+	var zero T
+	var lastErr error
+	for _, res := range resolvers {
+		if ctx.Err() != nil {
+			return zero, ctx.Err()
+		}
+		tryCtx, cancel := perTryCtx(ctx)
+		val, err := fn(tryCtx, res)
+		cancel()
+		if err == nil {
+			return val, nil
+		}
+		lastErr = err
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+			break
+		}
+	}
+	return zero, lastErr
 }
 
 func (d *Detector) addCIDRs(cidrs []string, provider string, priority int) {
@@ -348,9 +473,12 @@ func MatchHostname(host string) string {
 
 // EnrichOptions controls optional active/DNS enrichment steps in EnrichEndpointsWithOptions.
 type EnrichOptions struct {
-	DoPTR       bool
-	DoCNAME     bool
-	DoHTTPProbe bool
+	DoPTR            bool
+	DoCNAME          bool
+	DoHTTPProbe      bool
+	DNSServers       []string
+	Progress         io.Writer
+	ProgressInterval time.Duration
 }
 
 // ClassifyHTTPHeaders refines a base cloud/CDN provider using HTTP response headers
@@ -577,6 +705,24 @@ func (d *Detector) EnrichEndpoints(ctx context.Context, endpoints []model.Endpoi
 // when enabled) on each EndpointResult using CIDR matching, hostname hints, optional
 // CNAME lookups, optional PTR lookups, and optional single HEAD / TLS probes.
 func (d *Detector) EnrichEndpointsWithOptions(ctx context.Context, endpoints []model.EndpointResult, opts EnrichOptions) {
+	d.mu.RLock()
+	lookupCNAME := d.lookupCNAME
+	lookupPT := d.lookupPT
+	httpProbe := d.httpProbe
+	defaultCNAMEPtr := d.defaultCNAMEPtr
+	defaultPTPtr := d.defaultPTPtr
+	d.mu.RUnlock()
+
+	if len(opts.DNSServers) > 0 {
+		overrideCNAME, overridePT := newDirectDNSLookups(opts.DNSServers)
+		if lookupCNAME != nil && reflect.ValueOf(lookupCNAME).Pointer() == defaultCNAMEPtr {
+			lookupCNAME = overrideCNAME
+		}
+		if lookupPT != nil && reflect.ValueOf(lookupPT).Pointer() == defaultPTPtr {
+			lookupPT = overridePT
+		}
+	}
+
 	cnameHosts := make(map[string]struct{})
 	for i := range endpoints {
 		ip := endpointIP(endpoints[i])
@@ -590,7 +736,10 @@ func (d *Detector) EnrichEndpointsWithOptions(ctx context.Context, endpoints []m
 		}
 	}
 
-	if opts.DoCNAME && len(cnameHosts) > 0 && d.lookupCNAME != nil {
+	if opts.DoCNAME && len(cnameHosts) > 0 && lookupCNAME != nil {
+		if opts.Progress != nil {
+			_, _ = fmt.Fprintf(opts.Progress, "[enrich] resolving CNAME for %d hostname(s)...\n", len(cnameHosts))
+		}
 		cnameResults := make(map[string]string, len(cnameHosts))
 		var mu sync.Mutex
 		jobs := make(chan string, len(cnameHosts))
@@ -610,7 +759,7 @@ func (d *Detector) EnrichEndpointsWithOptions(ctx context.Context, endpoints []m
 						return
 					}
 					cCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-					cname, err := d.lookupCNAME(cCtx, host)
+					cname, err := lookupCNAME(cCtx, host)
 					cancel()
 					if err != nil {
 						continue
@@ -637,7 +786,7 @@ func (d *Detector) EnrichEndpointsWithOptions(ctx context.Context, endpoints []m
 	}
 
 	unresolvedIPs := make(map[string]struct{})
-	if opts.DoPTR && d.lookupPT != nil {
+	if opts.DoPTR && lookupPT != nil {
 		for i := range endpoints {
 			if endpoints[i].CloudProvider != "" {
 				continue
@@ -648,7 +797,10 @@ func (d *Detector) EnrichEndpointsWithOptions(ctx context.Context, endpoints []m
 		}
 	}
 
-	if opts.DoPTR && len(unresolvedIPs) > 0 && d.lookupPT != nil {
+	if opts.DoPTR && len(unresolvedIPs) > 0 && lookupPT != nil {
+		if opts.Progress != nil {
+			_, _ = fmt.Fprintf(opts.Progress, "[enrich] resolving PTR for %d IP(s)...\n", len(unresolvedIPs))
+		}
 		ptrResults := make(map[string]string, len(unresolvedIPs))
 		var mu sync.Mutex
 		jobs := make(chan string, len(unresolvedIPs))
@@ -668,7 +820,7 @@ func (d *Detector) EnrichEndpointsWithOptions(ctx context.Context, endpoints []m
 						return
 					}
 					ptCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-					names, err := d.lookupPT(ptCtx, ip)
+					names, err := lookupPT(ptCtx, ip)
 					cancel()
 					if err != nil {
 						continue
@@ -696,7 +848,7 @@ func (d *Detector) EnrichEndpointsWithOptions(ctx context.Context, endpoints []m
 		}
 	}
 
-	if opts.DoHTTPProbe && d.httpProbe != nil {
+	if opts.DoHTTPProbe && httpProbe != nil {
 		var probeIdxs []int
 		for i := range endpoints {
 			if endpoints[i].Error == nil && endpoints[i].Target.Protocol == model.ProtocolTLS {
@@ -704,13 +856,20 @@ func (d *Detector) EnrichEndpointsWithOptions(ctx context.Context, endpoints []m
 			}
 		}
 		if len(probeIdxs) > 0 {
+			var httpDone atomic.Int64
+			var stopHTTPProgress func()
+			if opts.Progress != nil {
+				_, _ = fmt.Fprintf(opts.Progress, "[enrich] probing HTTP headers for %d TLS endpoint(s)...\n", len(probeIdxs))
+				stopHTTPProgress = startEnrichProgressReporter(opts.Progress, int64(len(probeIdxs)), &httpDone, opts.ProgressInterval)
+			}
+
 			jobs := make(chan int, len(probeIdxs))
 			for _, idx := range probeIdxs {
 				jobs <- idx
 			}
 			close(jobs)
 
-			workers := min(32, len(probeIdxs))
+			workers := min(64, len(probeIdxs))
 			var wg sync.WaitGroup
 			for range workers {
 				wg.Add(1)
@@ -718,11 +877,13 @@ func (d *Detector) EnrichEndpointsWithOptions(ctx context.Context, endpoints []m
 					defer wg.Done()
 					for idx := range jobs {
 						if ctx.Err() != nil {
-							return
+							httpDone.Add(1)
+							continue
 						}
 						pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-						statusCode, hdr, err := d.httpProbe(pCtx, endpoints[idx])
+						statusCode, hdr, err := httpProbe(pCtx, endpoints[idx])
 						cancel()
+						httpDone.Add(1)
 						if err != nil {
 							continue
 						}
@@ -734,8 +895,77 @@ func (d *Detector) EnrichEndpointsWithOptions(ctx context.Context, endpoints []m
 				}()
 			}
 			wg.Wait()
+			if stopHTTPProgress != nil {
+				stopHTTPProgress()
+			}
 		}
 	}
+}
+
+func startEnrichProgressReporter(w io.Writer, total int64, completed *atomic.Int64, interval time.Duration) func() {
+	if interval <= 0 {
+		interval = defaultProgressInterval
+	}
+	start := time.Now()
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				doneCount := completed.Load()
+				elapsed := time.Since(start)
+				rate := 0.0
+				if elapsed > 0 {
+					rate = float64(doneCount) / elapsed.Seconds()
+				}
+				pct := float64(doneCount) * 100 / float64(total)
+				etaStr := "--"
+				if doneCount >= total {
+					etaStr = "0s"
+				} else if doneCount > 0 && rate > 0 {
+					rem := float64(total - doneCount)
+					eta := time.Duration(rem / rate * float64(time.Second))
+					etaStr = formatEnrichDuration(eta)
+				}
+				_, _ = fmt.Fprintf(w, "[enrich] HTTP headers %d/%d (%.1f%%, %.1f/s, ETA %s)\n", doneCount, total, pct, rate, etaStr)
+			case <-done:
+				doneCount := completed.Load()
+				elapsed := time.Since(start)
+				rate := 0.0
+				if elapsed > 0 {
+					rate = float64(doneCount) / elapsed.Seconds()
+				}
+				_, _ = fmt.Fprintf(w, "[enrich] completed HTTP headers %d/%d in %s (%.1f/s)\n", doneCount, total, formatEnrichDuration(elapsed), rate)
+				return
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		wg.Wait()
+	}
+}
+
+func formatEnrichDuration(d time.Duration) string {
+	if d <= 0 {
+		return "0s"
+	}
+	if d < time.Second {
+		return d.Round(time.Millisecond).String()
+	}
+	sec := int64(d.Round(time.Second) / time.Second)
+	if sec >= 3600 {
+		return fmt.Sprintf("%dh%02dm%02ds", sec/3600, (sec%3600)/60, sec%60)
+	}
+	if sec >= 60 {
+		return fmt.Sprintf("%dm%02ds", sec/60, sec%60)
+	}
+	return fmt.Sprintf("%ds", sec)
 }
 
 func endpointIP(ep model.EndpointResult) string {

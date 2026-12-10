@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -863,5 +864,73 @@ func TestNewDirectResolver_MockUDPAndFallback(t *testing.T) {
 	}
 	if !r.shouldUseDirectResolver(9) {
 		t.Errorf("shouldUseDirectResolver(9) = false, want true")
+	}
+}
+
+func TestRunner_ProgressAndCompletion(t *testing.T) {
+	var progress bytes.Buffer
+	cfg := Config{
+		Concurrency:      2,
+		ProbeTimeout:     time.Second,
+		TargetTimeout:    2 * time.Second,
+		MaxProbesPerHost: 2,
+		Progress:         &progress,
+		ProgressInterval: 10 * time.Millisecond,
+		Resolver: func(_ context.Context, _, host string) ([]netip.Addr, error) {
+			if host == "bad.example.test" {
+				return nil, errors.New("nxdomain")
+			}
+			return []netip.Addr{netip.MustParseAddr("192.0.2.1")}, nil
+		},
+	}
+
+	probers := map[model.Protocol]model.Prober{
+		model.ProtocolTLS: stubProber{fn: func(_ context.Context, _ model.DialFunc, _ model.Target, out *model.EndpointResult) {
+			time.Sleep(25 * time.Millisecond)
+			out.TLS = &model.TLSResult{NegotiatedVersion: "TLS 1.3"}
+		}},
+	}
+
+	targets := []model.Target{
+		{Host: "bad.example.test", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+		{Host: "good1.example.test", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+		{Host: "good2.example.test", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+		{Host: "good3.example.test", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+		{Host: "good4.example.test", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+	}
+
+	runner := NewRunner(cfg, probers)
+	results := runner.Run(context.Background(), targets)
+	if len(results) != len(targets) {
+		t.Fatalf("len(results) = %d, want %d", len(results), len(targets))
+	}
+
+	out := progress.String()
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected >= 2 progress lines (periodic + completion), got %d:\n%s", len(lines), out)
+	}
+
+	hasPeriodic := false
+	for _, line := range lines[:len(lines)-1] {
+		if strings.HasPrefix(line, "[scan] ") && strings.Contains(line, "/5 (") && strings.Contains(line, "%, ") && strings.Contains(line, "/s, ETA ") {
+			hasPeriodic = true
+			break
+		}
+	}
+	if !hasPeriodic {
+		t.Errorf("missing periodic progress line with percentage, rate, and ETA:\n%s", out)
+	}
+
+	last := lines[len(lines)-1]
+	if !strings.HasPrefix(last, "[scan] completed 5/5 endpoints in ") || !strings.Contains(last, "/s)") {
+		t.Errorf("last line = %q, want prefix %q and rate", last, "[scan] completed 5/5 endpoints in ")
+	}
+
+	// Empty target list must emit no progress output.
+	var emptyBuf bytes.Buffer
+	NewRunner(Config{Progress: &emptyBuf, ProgressInterval: 10 * time.Millisecond}, probers).Run(context.Background(), nil)
+	if emptyBuf.Len() != 0 {
+		t.Errorf("expected empty progress for 0 targets, got %q", emptyBuf.String())
 	}
 }

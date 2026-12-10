@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/netip"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/postfix/pqscout/internal/model"
@@ -24,6 +26,7 @@ const (
 	defaultProbeTimeout       = 5 * time.Second
 	defaultTargetTimeout      = 60 * time.Second
 	defaultMaxProbesPerHost   = 120
+	defaultProgressInterval   = 2 * time.Second
 	circuitBreakerThreshold   = 3
 )
 
@@ -40,6 +43,8 @@ type Config struct {
 	Dialer           DialContextFunc
 	Resolver         LookupIPFunc
 	DNSServers       []string
+	Progress         io.Writer
+	ProgressInterval time.Duration
 }
 
 type Runner struct {
@@ -62,6 +67,9 @@ func NewRunner(cfg Config, probers map[model.Protocol]model.Prober) *Runner {
 	}
 	if cfg.MaxProbesPerHost <= 0 {
 		cfg.MaxProbesPerHost = defaultMaxProbesPerHost
+	}
+	if cfg.ProgressInterval <= 0 {
+		cfg.ProgressInterval = defaultProgressInterval
 	}
 	if cfg.Dialer == nil {
 		cfg.Dialer = (&net.Dialer{}).DialContext
@@ -193,16 +201,88 @@ func (r *Runner) Run(ctx context.Context, targets []model.Target) []model.Endpoi
 		}
 	}
 
+	var completed atomic.Int64
+	if r.cfg.Progress != nil {
+		stopProgress := startProgressReporter(r.cfg.Progress, int64(len(targets)), &completed, r.cfg.ProgressInterval)
+		defer stopProgress()
+	}
+
 	// Step 1: Bounded DNS pre-resolution.
-	resolved := r.preResolve(ctx, targets, results)
+	resolved := r.preResolve(ctx, targets, results, &completed)
 	if len(resolved) == 0 {
 		return results
 	}
 
 	// Step 2: IP-lane grouping & round-robin fair scheduling.
-	r.scheduleAndRun(ctx, targets, resolved, results)
+	r.scheduleAndRun(ctx, targets, resolved, results, &completed)
 
 	return results
+}
+
+func startProgressReporter(w io.Writer, total int64, completed *atomic.Int64, interval time.Duration) func() {
+	if interval <= 0 {
+		interval = defaultProgressInterval
+	}
+	start := time.Now()
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				doneCount := completed.Load()
+				elapsed := time.Since(start)
+				rate := 0.0
+				if elapsed > 0 {
+					rate = float64(doneCount) / elapsed.Seconds()
+				}
+				pct := float64(doneCount) * 100 / float64(total)
+				etaStr := "--"
+				if doneCount >= total {
+					etaStr = "0s"
+				} else if doneCount > 0 && rate > 0 {
+					rem := float64(total - doneCount)
+					eta := time.Duration(rem / rate * float64(time.Second))
+					etaStr = formatProgressDuration(eta)
+				}
+				_, _ = fmt.Fprintf(w, "[scan] %d/%d (%.1f%%, %.1f/s, ETA %s)\n", doneCount, total, pct, rate, etaStr)
+			case <-done:
+				doneCount := completed.Load()
+				elapsed := time.Since(start)
+				rate := 0.0
+				if elapsed > 0 {
+					rate = float64(doneCount) / elapsed.Seconds()
+				}
+				_, _ = fmt.Fprintf(w, "[scan] completed %d/%d endpoints in %s (%.1f/s)\n", doneCount, total, formatProgressDuration(elapsed), rate)
+				return
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		wg.Wait()
+	}
+}
+
+func formatProgressDuration(d time.Duration) string {
+	if d <= 0 {
+		return "0s"
+	}
+	if d < time.Second {
+		return d.Round(time.Millisecond).String()
+	}
+	sec := int64(d.Round(time.Second) / time.Second)
+	if sec >= 3600 {
+		return fmt.Sprintf("%dh%02dm%02ds", sec/3600, (sec%3600)/60, sec%60)
+	}
+	if sec >= 60 {
+		return fmt.Sprintf("%dm%02ds", sec/60, sec%60)
+	}
+	return fmt.Sprintf("%ds", sec)
 }
 
 type ipLane struct {
@@ -284,7 +364,7 @@ func (s *laneScheduler) drainUnstarted() []resolvedTarget {
 	return unstarted
 }
 
-func (r *Runner) scheduleAndRun(ctx context.Context, targets []model.Target, resolved []resolvedTarget, results []model.EndpointResult) {
+func (r *Runner) scheduleAndRun(ctx context.Context, targets []model.Target, resolved []resolvedTarget, results []model.EndpointResult, completed *atomic.Int64) {
 	sched := newLaneScheduler(resolved)
 	dialer := newPacedDialer(r.cfg)
 
@@ -314,6 +394,9 @@ func (r *Runner) scheduleAndRun(ctx context.Context, targets []model.Target, res
 					return
 				}
 				r.runTarget(ctx, dialer, targets[rt.index], rt, &results[rt.index])
+				if completed != nil {
+					completed.Add(1)
+				}
 				sched.release(lane)
 			}
 		}()
@@ -330,13 +413,17 @@ func (r *Runner) scheduleAndRun(ctx context.Context, targets []model.Target, res
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			code = "timeout"
 		}
-		for _, rt := range sched.drainUnstarted() {
+		unstarted := sched.drainUnstarted()
+		for _, rt := range unstarted {
 			results[rt.index].ScannedAt = now
 			results[rt.index].Error = &model.EndpointError{
 				Code:    code,
 				Stage:   "resolve",
 				Message: ctx.Err().Error(),
 			}
+		}
+		if completed != nil && len(unstarted) > 0 {
+			completed.Add(int64(len(unstarted)))
 		}
 	}
 }
@@ -586,7 +673,7 @@ func (r *Runner) selectPreResolver(uniqueHostCount int) LookupIPFunc {
 	return net.DefaultResolver.LookupNetIP
 }
 
-func (r *Runner) preResolve(ctx context.Context, targets []model.Target, results []model.EndpointResult) []resolvedTarget {
+func (r *Runner) preResolve(ctx context.Context, targets []model.Target, results []model.EndpointResult, completed *atomic.Int64) []resolvedTarget {
 	type resolveOutcome struct {
 		ok           bool
 		laneKey      string
@@ -653,6 +740,9 @@ func (r *Runner) preResolve(ctx context.Context, targets []model.Target, results
 								Stage:   "resolve",
 								Message: msg,
 							}
+						}
+						if completed != nil {
+							completed.Add(int64(len(grp.indices)))
 						}
 						continue
 					}
