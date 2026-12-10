@@ -624,6 +624,18 @@ The following additive packages were implemented after the v1 baseline without b
 
 ---
 
+### v0.3.0 Extensions (Implemented)
+
+The following pure-Go modules were added with zero new external Go dependencies and zero Python/nmap requirements:
+
+1.  **CA Issuer Extraction (`internal/certinspect/ca_issuer.go`):** Normalizes leaf X.509 Issuer DNs into canonical CA names (`DigiCert`, `Let's Encrypt`, `Google Trust Services`, `Sectigo`, `Amazon Trust Services`, `GlobalSign`, `Entrust`, `Cloudflare`, `Self-Signed`, or raw `O`/`CN` for internal CAs), populated on `TLSResult.CAIssuer` and aggregated in `Summary.CAIssuers`.
+2.  **Cloud / CDN / Gateway & Server Attribution (`internal/cloudip/`):** Combines embedded Cloudflare & Fastly CIDRs, 24h-cached official AWS (`ip-ranges.json`) and Google (`cloud.json` + `goog.json`) feeds, direct UDP DNS CNAME/PTR lookups (defaulting to `1.1.1.1:53`/`8.8.8.8:53` or `--dns-servers`), and a single non-redirecting `HEAD /` TLS probe (opt out with `--no-http-probe` / `--no-cloud-detect`) to identify Cloudflare Zero Trust (Access/Tunnel/Gateway) vs CDN/WAF, AWS CloudFront/ALB/API Gateway/EC2, GCP Cloud LB / GKE Gateway / Cloud Run / GFE, Azure, Akamai, Fastly, and HTTP/SSH `Server` banners.
+3.  **Native Domain Perimeter Discovery & Rate-Limited TCP Port Scanner (`internal/discover/`, `internal/portscan/`):** `--domain` orchestrates `subfinder` (with built-in parallel passive CT fallback), `dnsx` (with built-in 200-worker direct UDP DNS fallback), and a quiet rate-limited pure-Go TCP connect port scanner (or `--portscanner naabu`) strictly on the 15 PQC ports (zero `nmap -sV` flooding), expanding open `(ip, port)` pairs back to per-SNI targets.
+4.  **Direct UDP DNS Bypass & In-Place TTY Progress (`internal/scanner/`, `internal/cloudip/`):** Deduplicates `preResolve` lookups by unique hostname, bypasses `systemd-resolved` automatically for large host sets or `--dns-servers`, and renders a single in-place `\r\033[2K` progress + ETA line on interactive terminals (clean newline-delimited output on pipes/logs).
+5.  **Self-Contained Executive HTML Report (`internal/report/html.go`):** `--html-out` / `--format html` emits a single offline HTML5 file with inline CSS/SVG charts (Risk donut, PQC compliance bars, clickable CA Issuers / Cloud Providers / Servers charts), KPI cards, searchable/filterable/sortable grid, expandable detail drawers, Print/PDF support, CSV export, and strict XSS/script-breakout escaping.
+
+---
+
 ### Verification Plan
 
 *   **Compilation/Build:** `CGO_ENABLED=0 go build -o bin/pqscout ./cmd/pqscout`

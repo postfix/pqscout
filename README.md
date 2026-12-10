@@ -35,20 +35,20 @@ Download the latest static binary archive for your OS/architecture and `SHA256SU
 **Linux (`amd64` / `arm64`):**
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
-tar -xzf pqscout_v0.2.0_linux_amd64.tar.gz
+tar -xzf pqscout_v0.3.0_linux_amd64.tar.gz
 ./pqscout --version
 ```
 
 **macOS (`arm64` Apple Silicon / `amd64` Intel):**
 ```bash
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-tar -xzf pqscout_v0.2.0_darwin_arm64.tar.gz
+tar -xzf pqscout_v0.3.0_darwin_arm64.tar.gz
 ./pqscout --version
 ```
 
 **Windows (`amd64` / `arm64`, PowerShell):**
 ```powershell
-Expand-Archive pqscout_v0.2.0_windows_amd64.zip -DestinationPath .\pqscout
+Expand-Archive pqscout_v0.3.0_windows_amd64.zip -DestinationPath .\pqscout
 .\pqscout\pqscout.exe --version
 ```
 
@@ -72,8 +72,9 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=dev" -o bin/pqs
 # Scan a single HTTPS endpoint (concise Risk Score + summary on stdout)
 pqscout example.com
 
-# Full native domain perimeter assessment with executive HTML, Markdown, and JSON reports
-pqscout --domain example.com --policy nist --concurrency 64 --html-out report.html --md-out report.md --json-out report.json
+# Full enterprise domain perimeter assessment (subdomains -> DNS -> rate-limited PQC portscan -> scan -> executive HTML/JSON/MD)
+pqscout --domain example.com --policy nist --concurrency 128 --timeout 3s --per-host-delay 10ms \
+  --html-out report.html --json-out report.json --md-out report.md
 
 # Scan mixed TLS, QUIC/HTTP3, DTLS, OpenVPN, IPsec, SSH, and SMTP STARTTLS endpoints
 pqscout https://example.com quic://example.com dtls://vpn.example.com openvpn://vpn.example.com ike://vpn.example.com ssh://bastion.example.com --json-out report.json
@@ -94,22 +95,27 @@ pqscout --targets internal.txt --ca-bundle corp-ca.pem --policy bsi-anssi --fail
 ### Example Terminal Output
 ```text
 PQC Perimeter Assessment Report
-Policy: nist (base: nist) | Tool: v0.2.0 | Scanned: 2026-12-10T08:35:48Z | Duration: 801ms
-Summary: Total=1 Errored=0 Truncated=0 | Risk: critical=0 high=0 medium=0 low=1 unknown=0
+Policy: nist (base: nist) | Tool: v0.3.0 | Scanned: 2026-12-10T18:59:56Z | Duration: 5228ms
+Summary: Total=3 Errored=0 Truncated=0 | Risk: critical=1 high=0 medium=2 low=0 unknown=0
+CA Issuers: Google Trust Services (2), Amazon Trust Services (1)
+Cloud / CDN: AWS (CloudFront) (1), Cloudflare (CDN/WAF) (1), GCP / Google Frontend (1)
+Servers: cloudflare (1), gws (1), nginx/1.26.2 (1)
 
-Endpoint          Protocol  Risk          Risk Summary
---------          --------  ----          ------------
-example.com:443   tls       LOW (10/100)  Supports approved PQC key exchange (X25519MLKEM768), protecting TLS 1.3 sessions against harvest-now-decrypt-later attacks. Certificates are valid through 2027-02-21 using classical authentication, and TLS 1.2 remains enabled for legacy clients without PQC protection.
+Endpoint            Protocol  Provider               Server        CA Issuer              Risk               Risk Summary
+--------            --------  --------               ------        ---------              ----               ------------
+cloudflare.com:443  tls       Cloudflare (CDN/WAF)   cloudflare    Google Trust Services  LOW (10/100)       Supports approved PQC key exchange (X25519MLKEM768), protecting TLS 1.3 sessions against harvest-now-decrypt-later attacks.
+www.google.com:443  tls       GCP / Google Frontend  gws           Google Trust Services  LOW (10/100)       Supports approved PQC key exchange (X25519MLKEM768), protecting TLS 1.3 sessions against harvest-now-decrypt-later attacks.
+aws.amazon.com:443  tls       AWS (CloudFront)       nginx/1.26.2  Amazon Trust Services  HIGH (55/100)      Exposed to harvest-now-decrypt-later attacks: no policy-approved PQC TLS key exchange is supported.
 ```
 
 ### Example JSON Output & `jq` Queries
-Full cryptographic observations (TLS versions, every accepted cipher suite, classical & PQC named groups, X.509 certificate chains/OIDs/fingerprints, SSH `KEXINIT`/host keys/certs, IPsec IKEv2/IKEv1 proposals & ML-KEM/PPK flags, and split policy grades) are emitted via `--format json` or `--json-out`:
+Full cryptographic observations (TLS versions, every accepted cipher suite, classical & PQC named groups, X.509 certificate chains/OIDs/fingerprints, normalized CA issuers, Cloud/CDN/Gateway & server banners, SSH `KEXINIT`/host keys/certs, IPsec IKEv2/IKEv1 proposals & ML-KEM/PPK flags, and split policy grades) are emitted via `--format json` or `--json-out`:
 
 ```json
 {
   "schema_version": "1.0",
   "scan_metadata": {
-    "tool_version": "v0.2.0",
+    "tool_version": "v0.3.0",
     "policy_name": "nist",
     "policy_base": "nist",
     "targets_total": 1
@@ -119,16 +125,22 @@ Full cryptographic observations (TLS versions, every accepted cipher suite, clas
     "errored": 0,
     "truncated": 0,
     "risk": { "critical": 0, "high": 0, "medium": 0, "low": 1, "unknown": 0 },
-    "overall": { "pass": 1, "warn": 0, "fail": 0, "unknown": 0 }
+    "overall": { "pass": 1, "warn": 0, "fail": 0, "unknown": 0 },
+    "ca_issuers": { "Google Trust Services": 1 },
+    "cloud_providers": { "Cloudflare (CDN/WAF)": 1 },
+    "servers": { "cloudflare": 1 }
   },
   "endpoints": [
     {
       "target": { "host": "example.com", "port": 443, "protocol": "tls", "sni": "example.com" },
-      "resolved_ip": "93.184.216.34",
+      "resolved_ip": "104.16.132.229",
+      "cloud_provider": "Cloudflare (CDN/WAF)",
+      "server": "cloudflare",
       "tls": {
         "negotiated_version": "TLS 1.3",
         "negotiated_group": "X25519MLKEM768",
         "pqc_kex_preferred": true,
+        "ca_issuer": "Google Trust Services",
         "accepted_versions": ["TLS 1.3", "TLS 1.2"],
         "accepted_ciphers": [ "..." ],
         "supported_groups": [ "..." ],
@@ -323,7 +335,7 @@ classical_hygiene:
 
 ## Architecture & Development
 
-Pipeline: `Load (targets) -> Scan (scanner + tlsprobe/quicprobe/dtlsprobe/openvpnprobe/starttls/certinspect/sshprobe/ikeprobe) -> Evaluate (policy) -> Render (report)`.
+Pipeline: `Discover (discover + portscan) / Load (targets) -> Scan (scanner + tlsprobe/quicprobe/dtlsprobe/openvpnprobe/starttls/certinspect/sshprobe/ikeprobe) -> Enrich (cloudip) -> Evaluate (policy) -> Render (report: table/markdown/json/html)`.
 
 - Detailed design specification: [docs/designs/pqc-perimeter-assessment.md](./docs/designs/pqc-perimeter-assessment.md)
 
@@ -340,9 +352,9 @@ go test -count=1 -race -cover ./...
 ```
 
 ### Creating a Release
-Pushing a semantic version tag (e.g., `v0.2.0`) triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml), which runs `go vet` + `go test -race`, cross-compiles static `CGO_ENABLED=0` binaries for Linux, macOS, and Windows (`amd64` + `arm64`), generates `SHA256SUMS.txt`, and publishes a GitHub Release automatically:
+Pushing a semantic version tag (e.g., `v0.3.0`) triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml), which runs `go vet` + `go test -race`, cross-compiles static `CGO_ENABLED=0` binaries for Linux, macOS, and Windows (`amd64` + `arm64`), generates `SHA256SUMS.txt`, and publishes a GitHub Release automatically:
 
 ```bash
-git tag -a v0.2.0 -m "Release v0.2.0"
-git push origin v0.2.0
+git tag -a v0.3.0 -m "Release v0.3.0"
+git push origin v0.3.0
 ```

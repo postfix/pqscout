@@ -8,6 +8,7 @@ dist/
 pqc-audit-*/
 report.json
 report.md
+report.html
 *.out
 coverage.txt
 
