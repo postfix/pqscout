@@ -1,0 +1,329 @@
+package model
+
+import (
+	"context"
+	"errors"
+	"net"
+	"time"
+)
+
+const SchemaVersion = "1.0"
+
+var (
+	ErrProbeBudgetExceeded = errors.New("probe budget exceeded")
+	ErrCircuitOpen         = errors.New("endpoint circuit breaker open")
+)
+
+type DialFunc func(ctx context.Context) (net.Conn, error)
+
+type Prober interface {
+	Probe(ctx context.Context, dial DialFunc, target Target, out *EndpointResult)
+}
+
+type Protocol string
+
+const (
+	ProtocolTLS     Protocol = "tls"
+	ProtocolSSH     Protocol = "ssh"
+	ProtocolSMTP    Protocol = "smtp"
+	ProtocolIMAP    Protocol = "imap"
+	ProtocolPOP3    Protocol = "pop3"
+	ProtocolLDAP    Protocol = "ldap"
+	ProtocolFTP     Protocol = "ftp"
+	ProtocolIKE     Protocol = "ike"
+	ProtocolIKENATT Protocol = "ike-natt"
+)
+
+func (p Protocol) IsSTARTTLS() bool {
+	switch p {
+	case ProtocolSMTP, ProtocolIMAP, ProtocolPOP3, ProtocolLDAP, ProtocolFTP:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p Protocol) IsTLSFamily() bool {
+	return p == ProtocolTLS || p.IsSTARTTLS()
+}
+
+func (p Protocol) IsIKE() bool {
+	return p == ProtocolIKE || p == ProtocolIKENATT
+}
+
+func (p Protocol) TransportNetwork() string {
+	if p.IsIKE() {
+		return "udp"
+	}
+	return "tcp"
+}
+
+type GradeStatus string
+
+const (
+	GradePass    GradeStatus = "pass"
+	GradeWarn    GradeStatus = "warn"
+	GradeFail    GradeStatus = "fail"
+	GradeUnknown GradeStatus = "unknown"
+)
+
+// NewStatusCounts returns a status count map with all four GradeStatus keys initialized to 0.
+func NewStatusCounts() map[GradeStatus]int {
+	return map[GradeStatus]int{
+		GradePass:    0,
+		GradeWarn:    0,
+		GradeFail:    0,
+		GradeUnknown: 0,
+	}
+}
+
+type RiskLevel string
+
+const (
+	RiskLow      RiskLevel = "low"
+	RiskMedium   RiskLevel = "medium"
+	RiskHigh     RiskLevel = "high"
+	RiskCritical RiskLevel = "critical"
+	RiskUnknown  RiskLevel = "unknown"
+)
+
+// NewRiskCounts returns a risk count map with all five RiskLevel keys initialized to 0.
+func NewRiskCounts() map[RiskLevel]int {
+	return map[RiskLevel]int{
+		RiskCritical: 0,
+		RiskHigh:     0,
+		RiskMedium:   0,
+		RiskLow:      0,
+		RiskUnknown:  0,
+	}
+}
+
+type RiskAssessment struct {
+	Score   int       `json:"score"`   // 0 (lowest risk) to 100 (highest risk); -1 when unknown/error
+	Level   RiskLevel `json:"level"`   // "low" | "medium" | "high" | "critical" | "unknown"
+	Summary string    `json:"summary"` // 1-2 plain-English sentences describing the risk and action
+}
+
+type Target struct {
+	Host         string   `json:"host"`
+	Port         int      `json:"port"`
+	Protocol     Protocol `json:"protocol"`
+	SNI          string   `json:"sni,omitempty"`
+	Source       string   `json:"source"` // "cli" | "file" | "nmap_xml"
+	InitWarnings []string `json:"-"`      // copied into EndpointResult.Warnings at scan start
+}
+
+type EndpointError struct {
+	Code    string `json:"code"`  // "dns_error" | "dial_error" | "timeout" | "rate_limited" | "protocol_error" | "circuit_open"
+	Stage   string `json:"stage"` // "resolve" | "starttls" | "tls_handshake" | "tls_groups" | "tls_ciphers" | "ssh_kexinit" | "ssh_hostkeys"
+	Message string `json:"message"`
+}
+
+type ScanMetadata struct {
+	ToolVersion      string    `json:"tool_version"`
+	ScannedAt        time.Time `json:"scanned_at"`
+	DurationMS       int64     `json:"duration_ms"`
+	PolicyName       string    `json:"policy_name"` // defaults to PolicyBase if custom policy omits name
+	PolicyBase       string    `json:"policy_base"`
+	TargetsTotal     int       `json:"targets_total"`
+	SkippedNmapPorts int       `json:"skipped_nmap_ports,omitempty"`
+}
+
+type Summary struct {
+	Total            int                 `json:"total"`
+	Errored          int                 `json:"errored"`
+	Truncated        int                 `json:"truncated"`
+	Risk             map[RiskLevel]int   `json:"risk"`              // all 5 keys initialized to 0
+	Overall          map[GradeStatus]int `json:"overall"`           // all 4 keys initialized to 0
+	KEXHNDL          map[GradeStatus]int `json:"kex_hndl"`          // all 4 keys initialized to 0
+	AuthLifetime     map[GradeStatus]int `json:"auth_lifetime"`     // all 4 keys initialized to 0
+	ClassicalHygiene map[GradeStatus]int `json:"classical_hygiene"` // all 4 keys initialized to 0
+}
+
+type ScanReport struct {
+	SchemaVersion string           `json:"schema_version"`
+	Metadata      ScanMetadata     `json:"scan_metadata"`
+	Summary       Summary          `json:"summary"`
+	Endpoints     []EndpointResult `json:"endpoints"`
+}
+
+type EndpointResult struct {
+	Target          Target         `json:"target"`
+	ResolvedIP      string         `json:"resolved_ip,omitempty"`
+	ScannedAt       time.Time      `json:"scanned_at"`
+	DurationMS      int64          `json:"duration_ms"`
+	ProbesSent      int            `json:"probes_sent"`
+	ProbesTruncated bool           `json:"probes_truncated,omitempty"`
+	TruncatedStage  string         `json:"truncated_stage,omitempty"`  // "tls_groups" | "tls_ciphers" | "ssh_hostkeys"
+	TruncatedReason string         `json:"truncated_reason,omitempty"` // "probe_budget" | "rate_limited" | "circuit_open" | "target_timeout"
+	Warnings        []string       `json:"warnings,omitempty"`         // single consolidated warning slice
+	Error           *EndpointError `json:"error,omitempty"`
+	TLS             *TLSResult     `json:"tls,omitempty"`
+	SSH             *SSHResult     `json:"ssh,omitempty"`
+	IKE             *IKEResult     `json:"ike,omitempty"`
+	Grade           GradeVerdict   `json:"grade"`
+}
+
+// AppendWarning appends w to out.Warnings if not already present.
+func (r *EndpointResult) AppendWarning(w string) {
+	if w == "" {
+		return
+	}
+	for _, existing := range r.Warnings {
+		if existing == w {
+			return
+		}
+	}
+	r.Warnings = append(r.Warnings, w)
+}
+
+type CipherSuiteInfo struct {
+	ID          uint16 `json:"id"`
+	Name        string `json:"name"`
+	TLSVersion  string `json:"tls_version"`  // "TLS 1.0" | "TLS 1.1" | "TLS 1.2" | "TLS 1.3"
+	KeyExchange string `json:"key_exchange"` // "TLS13" | "ECDHE" | "DHE" | "RSA" | "EXPORT" | "NULL"
+	Cipher      string `json:"cipher"`       // "AES-256-GCM" | "AES-128-GCM" | "AES-128-CCM" | "AES-128-CCM-8" | "CHACHA20" | "AES-CBC" | "3DES" | "RC4" | "CAMELLIA" | "ARIA" | "NULL" | "EXPORT"
+	AEAD        bool   `json:"aead"`
+	CipherBits  int    `json:"cipher_bits"`
+}
+
+type NamedGroupInfo struct {
+	ID            uint16 `json:"id"`
+	Name          string `json:"name"`
+	TLSVersion    string `json:"tls_version"`
+	IsPQC         bool   `json:"is_pqc"`
+	IsHybrid      bool   `json:"is_hybrid"`
+	NISTLevel     int    `json:"nist_level,omitempty"`
+	DetectionMode string `json:"detection_mode"` // "handshake" | "hrr" | "server_hello"
+}
+
+type TLSResult struct {
+	StartTLSUsed         bool              `json:"starttls_used"` // true whenever a STARTTLS protocol path is attempted
+	StartTLSSupported    *bool             `json:"starttls_supported,omitempty"`
+	NegotiatedVersion    string            `json:"negotiated_version,omitempty"`
+	NegotiatedCipher     string            `json:"negotiated_cipher,omitempty"`
+	NegotiatedGroup      string            `json:"negotiated_group,omitempty"`
+	PQCKEXPreferred      *bool             `json:"pqc_kex_preferred,omitempty"` // true/false on Stage 1 TLS 1.3 handshake; nil otherwise
+	PQCGroupScanComplete bool              `json:"pqc_group_scan_complete"`
+	CipherScanComplete   bool              `json:"cipher_scan_complete"`
+	AcceptedVersions     []string          `json:"accepted_versions,omitempty"`
+	AcceptedCiphers      []CipherSuiteInfo `json:"accepted_ciphers,omitempty"`
+	SupportedGroups      []NamedGroupInfo  `json:"supported_groups,omitempty"`
+	CertChain            []CertInfo        `json:"cert_chain,omitempty"`
+	ChainTrust           *ChainTrustInfo   `json:"chain_trust,omitempty"`
+}
+
+type CertInfo struct {
+	Position           int       `json:"position"` // 0 = leaf
+	Subject            string    `json:"subject"`
+	Issuer             string    `json:"issuer"`
+	Serial             string    `json:"serial"` // lowercase hex (SerialNumber.Text(16))
+	IsCA               bool      `json:"is_ca"`
+	SelfSigned         bool      `json:"self_signed"`
+	SignatureAlgorithm string    `json:"signature_algorithm"` // "SHA256-RSA" | "ECDSA-SHA256" | "Ed25519" | "Ed448" | "ML-DSA-44|65|87" | "SLH-DSA-*" | dotted OID
+	SignatureOID       string    `json:"signature_oid"`
+	PublicKeyAlgorithm string    `json:"public_key_algorithm"` // "RSA" | "ECDSA" | "Ed25519" | "Ed448" | "DSA" | "ML-DSA-44|65|87" | "SLH-DSA-*" | dotted OID
+	PublicKeyOID       string    `json:"public_key_oid"`
+	PublicKeyBits      int       `json:"public_key_bits,omitempty"`
+	PublicKeyCurve     string    `json:"public_key_curve,omitempty"` // "P-256" | "P-384" | "P-521" | "Ed25519" | "Ed448"
+	IsPQCSignature     bool      `json:"is_pqc_signature"`
+	IsPQCPublicKey     bool      `json:"is_pqc_public_key"`
+	NotBefore          time.Time `json:"not_before"`
+	NotAfter           time.Time `json:"not_after"`
+	RemainingDays      int       `json:"remaining_days"` // floor days; negative if expired
+	SANDNS             []string  `json:"san_dns,omitempty"`
+	SANIPs             []string  `json:"san_ips,omitempty"`
+	SHA256Fingerprint  string    `json:"sha256_fingerprint"` // lowercase 64-char hex
+	ParseMode          string    `json:"parse_mode"`         // "x509" | "x509+asn1_oid"
+}
+
+type ChainTrustInfo struct {
+	Trusted           bool   `json:"trusted"`
+	HostnameMatched   *bool  `json:"hostname_matched,omitempty"` // nil for IP-only targets
+	Expired           bool   `json:"expired"`                    // leaf + non-root intermediates
+	NotYetValid       bool   `json:"not_yet_valid"`              // leaf + non-root intermediates
+	SelfSigned        bool   `json:"self_signed"`                // leaf-only (CertChain[0].SelfSigned)
+	VerificationError string `json:"verification_error,omitempty"`
+}
+
+type SSHResult struct {
+	Banner            string           `json:"banner,omitempty"`
+	KEXAlgorithms     []string         `json:"kex_algorithms,omitempty"`
+	HostKeyAlgorithms []string         `json:"host_key_algorithms,omitempty"`
+	CiphersC2S        []string         `json:"ciphers_c2s,omitempty"`
+	CiphersS2C        []string         `json:"ciphers_s2c,omitempty"`
+	MACsC2S           []string         `json:"macs_c2s,omitempty"`
+	MACsS2C           []string         `json:"macs_s2c,omitempty"`
+	CompressionC2S    []string         `json:"compression_c2s,omitempty"`
+	CompressionS2C    []string         `json:"compression_s2c,omitempty"`
+	HostKeys          []SSHHostKeyInfo `json:"host_keys,omitempty"`
+}
+
+type SSHHostKeyInfo struct {
+	Algorithm         string       `json:"algorithm"`          // negotiated KEXINIT algorithm e.g. "rsa-sha2-512", "ssh-ed25519", "ssh-ed25519-cert-v01@openssh.com"
+	KeyType           string       `json:"key_type"`           // "RSA" | "ECDSA" | "Ed25519" | "DSA" | raw wire string
+	Bits              int          `json:"bits,omitempty"`
+	Curve             string       `json:"curve,omitempty"`    // "P-256" | "P-384" | "P-521"
+	SHA256Fingerprint string       `json:"sha256_fingerprint"` // "SHA256:<unpadded-base64>" over full K_S wire blob (matches ssh-keygen -lf)
+	IsPQC             bool         `json:"is_pqc"`             // true for wire key types matching PQC families (mldsa, slhdsa, sphincs, dilithium)
+	Certificate       *SSHCertInfo `json:"certificate,omitempty"`
+}
+
+type SSHCertInfo struct {
+	KeyID              string     `json:"key_id"`
+	CertType           string     `json:"cert_type"` // "host" | "user"
+	SignatureAlgorithm string     `json:"signature_algorithm"`
+	ValidAfter         time.Time  `json:"valid_after"`
+	ValidBefore        *time.Time `json:"valid_before,omitempty"` // nil when Forever == true
+	Forever            bool       `json:"forever,omitempty"`      // true when valid_before >= math.MaxInt64
+	RemainingDays      *int       `json:"remaining_days,omitempty"`
+	Principals         []string   `json:"principals,omitempty"`
+}
+
+type IKETransformInfo struct {
+	ID        uint16 `json:"id"`
+	Name      string `json:"name"`
+	KeyBits   int    `json:"key_bits,omitempty"`
+	AEAD      bool   `json:"aead,omitempty"`
+	IsPQC     bool   `json:"is_pqc,omitempty"`
+	NISTLevel int    `json:"nist_level,omitempty"`
+}
+
+type IKEProposalInfo struct {
+	Encryption   IKETransformInfo   `json:"encryption"`
+	PRF          *IKETransformInfo  `json:"prf,omitempty"`
+	Integrity    *IKETransformInfo  `json:"integrity,omitempty"`
+	KeyExchange  IKETransformInfo   `json:"key_exchange"`
+	AdditionalKE []IKETransformInfo `json:"additional_ke,omitempty"` // RFC 9370 ADDKE1..ADDKE7
+}
+
+type IKEResult struct {
+	NATTraversal             bool               `json:"nat_traversal"`
+	IKEv2Supported           bool               `json:"ikev2_supported"`
+	IKEv1Supported           bool               `json:"ikev1_supported"`
+	IntermediateExchange     bool               `json:"intermediate_exchange_supported"` // RFC 9242 notify 16438
+	UsePPK                   bool               `json:"use_ppk_supported"`               // RFC 8784 notify 16435 / USE_PPK_INT 16441
+	VendorIDs                []string           `json:"vendor_ids,omitempty"`
+	AcceptedVersions         []string           `json:"accepted_versions,omitempty"` // "IKEv2" | "IKEv1"
+	NegotiatedProposal       *IKEProposalInfo   `json:"negotiated_proposal,omitempty"`
+	SupportedPQCKeyExchanges []IKETransformInfo `json:"supported_pqc_key_exchanges,omitempty"`
+	SupportedKeyExchanges    []IKETransformInfo `json:"supported_key_exchanges,omitempty"`
+	SupportedEncryptions     []IKETransformInfo `json:"supported_encryptions,omitempty"`
+	SupportedPRFs            []IKETransformInfo `json:"supported_prfs,omitempty"`
+	SupportedIntegrities     []IKETransformInfo `json:"supported_integrities,omitempty"`
+	PQCScanComplete          bool               `json:"pqc_scan_complete"`
+	ClassicalScanComplete    bool               `json:"classical_scan_complete"`
+}
+
+type DimensionGrade struct {
+	Status  GradeStatus `json:"status"`
+	Reasons []string    `json:"reasons,omitempty"`
+}
+
+type GradeVerdict struct {
+	Overall          GradeStatus    `json:"overall"`
+	Risk             RiskAssessment `json:"risk"`
+	KEXHNDL          DimensionGrade `json:"kex_hndl"`
+	AuthLifetime     DimensionGrade `json:"auth_lifetime"`
+	ClassicalHygiene DimensionGrade `json:"classical_hygiene"`
+}

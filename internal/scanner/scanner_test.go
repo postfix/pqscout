@@ -1,0 +1,627 @@
+package scanner
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/postfix/pqscout/internal/model"
+)
+
+type stubProber struct {
+	fn func(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult)
+}
+
+func (p stubProber) Probe(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult) {
+	p.fn(ctx, dial, target, out)
+}
+
+func TestRunner_InitWarningsDeterministicOrderAndDNSError(t *testing.T) {
+	var dialCalls atomic.Int32
+	cfg := Config{
+		Concurrency:      4,
+		ProbeTimeout:     time.Second,
+		TargetTimeout:    2 * time.Second,
+		MaxProbesPerHost: 10,
+		Resolver: func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			switch host {
+			case "bad.example.com":
+				return nil, errors.New("no such host")
+			case "good1.example.com":
+				return []netip.Addr{netip.MustParseAddr("192.0.2.1")}, nil
+			case "good2.example.com":
+				return []netip.Addr{netip.MustParseAddr("192.0.2.2")}, nil
+			default:
+				return nil, errors.New("unexpected host")
+			}
+		},
+		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialCalls.Add(1)
+			return nil, errors.New("not used in stub prober")
+		},
+	}
+
+	probers := map[model.Protocol]model.Prober{
+		model.ProtocolTLS: stubProber{fn: func(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult) {
+			if target.Host == "bad.example.com" {
+				t.Errorf("prober must not be called for DNS-failed host %s", target.Host)
+			}
+			out.TLS = &model.TLSResult{NegotiatedVersion: "TLS 1.3"}
+		}},
+	}
+
+	targets := []model.Target{
+		{Host: "good1.example.com", Port: 443, Protocol: model.ProtocolTLS, SNI: "good1.example.com", Source: "cli", InitWarnings: []string{"init_warn_1"}},
+		{Host: "bad.example.com", Port: 443, Protocol: model.ProtocolTLS, SNI: "bad.example.com", Source: "cli", InitWarnings: []string{"init_warn_dns"}},
+		{Host: "good2.example.com", Port: 8443, Protocol: model.ProtocolTLS, SNI: "good2.example.com", Source: "cli"},
+	}
+
+	runner := NewRunner(cfg, probers)
+	results := runner.Run(context.Background(), targets)
+
+	if len(results) != len(targets) {
+		t.Fatalf("len(results) = %d, want %d", len(results), len(targets))
+	}
+	for i, want := range targets {
+		if results[i].Target.Host != want.Host || results[i].Target.Port != want.Port {
+			t.Errorf("results[%d].Target = %s:%d, want %s:%d", i, results[i].Target.Host, results[i].Target.Port, want.Host, want.Port)
+		}
+		// Ensure zero policy evaluation.
+		if results[i].Grade.Overall != "" || results[i].Grade.KEXHNDL.Status != "" {
+			t.Errorf("results[%d].Grade unexpectedly populated: %+v", i, results[i].Grade)
+		}
+	}
+
+	if len(results[0].Warnings) != 1 || results[0].Warnings[0] != "init_warn_1" {
+		t.Errorf("results[0].Warnings = %v, want [init_warn_1]", results[0].Warnings)
+	}
+	if results[0].TLS == nil || results[0].TLS.NegotiatedVersion != "TLS 1.3" {
+		t.Errorf("results[0].TLS = %+v, want TLS 1.3", results[0].TLS)
+	}
+
+	if results[1].Error == nil || results[1].Error.Code != "dns_error" || results[1].Error.Stage != "resolve" {
+		t.Errorf("results[1].Error = %+v, want dns_error/resolve", results[1].Error)
+	}
+	if len(results[1].Warnings) != 1 || results[1].Warnings[0] != "init_warn_dns" {
+		t.Errorf("results[1].Warnings = %v, want [init_warn_dns]", results[1].Warnings)
+	}
+	if results[1].ScannedAt.IsZero() {
+		t.Errorf("results[1].ScannedAt is zero")
+	}
+	if dialCalls.Load() != 0 {
+		t.Errorf("dialCalls = %d, want 0", dialCalls.Load())
+	}
+}
+
+func TestRunner_BoundedDNSPreResolutionAndIPLiteralBypass(t *testing.T) {
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var resolverCalls atomic.Int32
+
+	cfg := Config{
+		Concurrency:      2,
+		ProbeTimeout:     40 * time.Millisecond,
+		TargetTimeout:    time.Second,
+		MaxProbesPerHost: 5,
+		Resolver: func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			resolverCalls.Add(1)
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if host == "slow-dns.example.com" {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			time.Sleep(15 * time.Millisecond)
+			return []netip.Addr{netip.MustParseAddr("192.0.2.50")}, nil
+		},
+	}
+
+	probers := map[model.Protocol]model.Prober{
+		model.ProtocolTLS: stubProber{fn: func(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult) {
+			out.TLS = &model.TLSResult{NegotiatedVersion: "TLS 1.3"}
+		}},
+	}
+
+	targets := []model.Target{
+		{Host: "192.0.2.99", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+		{Host: "2001:db8::1", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+		{Host: "a.example.com", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+		{Host: "b.example.com", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+		{Host: "c.example.com", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+		{Host: "slow-dns.example.com", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+	}
+
+	results := NewRunner(cfg, probers).Run(context.Background(), targets)
+	if resolverCalls.Load() != 4 {
+		t.Errorf("resolverCalls = %d, want 4 (IP literals should bypass DNS)", resolverCalls.Load())
+	}
+	if maxInFlight.Load() > 2 {
+		t.Errorf("maxInFlight DNS lookups = %d, want <= 2", maxInFlight.Load())
+	}
+	if results[5].Error == nil || results[5].Error.Code != "dns_error" {
+		t.Errorf("slow-dns Error = %+v, want dns_error", results[5].Error)
+	}
+}
+
+func TestRunner_FairIPLaneSchedulingAndTargetTimeoutStartsOnAcquisition(t *testing.T) {
+	var lane1Active atomic.Int32
+	var lane1Max atomic.Int32
+	v1Started := make(chan struct{})
+	siblingStarted := make(chan struct{})
+
+	cfg := Config{
+		Concurrency:      2,
+		ProbeTimeout:     500 * time.Millisecond,
+		TargetTimeout:    90 * time.Millisecond,
+		MaxProbesPerHost: 5,
+		Resolver: func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			switch host {
+			case "sibling.example.com":
+				return []netip.Addr{netip.MustParseAddr("192.0.2.20")}, nil
+			default:
+				// Return IPs in varying order to verify canonical sorted IP-set lane grouping.
+				if host == "v2.example.com" {
+					return []netip.Addr{netip.MustParseAddr("192.0.2.11"), netip.MustParseAddr("192.0.2.10")}, nil
+				}
+				return []netip.Addr{netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("192.0.2.11")}, nil
+			}
+		},
+	}
+
+	probers := map[model.Protocol]model.Prober{
+		model.ProtocolTLS: stubProber{fn: func(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult) {
+			if target.Host == "sibling.example.com" {
+				close(siblingStarted)
+				out.TLS = &model.TLSResult{NegotiatedVersion: "TLS 1.3"}
+				return
+			}
+			cur := lane1Active.Add(1)
+			defer lane1Active.Add(-1)
+			for {
+				prev := lane1Max.Load()
+				if cur <= prev || lane1Max.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if target.Host == "v1.example.com" {
+				close(v1Started)
+				select {
+				case <-siblingStarted:
+				case <-ctx.Done():
+					out.Error = &model.EndpointError{Code: "timeout", Stage: "tls_handshake", Message: ctx.Err().Error()}
+					return
+				}
+			}
+			// 45ms per co-hosted vhost -> 3 * 45ms = 135ms > 90ms TargetTimeout,
+			// so v3 succeeds only if TargetTimeout begins upon lane acquisition.
+			select {
+			case <-time.After(45 * time.Millisecond):
+			case <-ctx.Done():
+				out.Error = &model.EndpointError{Code: "timeout", Stage: "tls_handshake", Message: ctx.Err().Error()}
+				return
+			}
+			out.TLS = &model.TLSResult{NegotiatedVersion: "TLS 1.3"}
+		}},
+	}
+
+	targets := []model.Target{
+		{Host: "v1.example.com", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+		{Host: "v2.example.com", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+		{Host: "v3.example.com", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+		{Host: "sibling.example.com", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+	}
+
+	results := NewRunner(cfg, probers).Run(context.Background(), targets)
+	if lane1Max.Load() != 1 {
+		t.Errorf("lane1Max active targets = %d, want 1", lane1Max.Load())
+	}
+	for i, res := range results {
+		if res.Error != nil {
+			t.Errorf("results[%d] (%s) unexpected error: %+v", i, res.Target.Host, res.Error)
+		}
+		if res.TLS == nil {
+			t.Errorf("results[%d] (%s) TLS result nil", i, res.Target.Host)
+		}
+	}
+}
+
+type mockConn struct {
+	net.Conn
+	remoteAddr net.Addr
+	deadline   time.Time
+}
+
+func (c *mockConn) RemoteAddr() net.Addr { return c.remoteAddr }
+func (c *mockConn) Close() error         { return nil }
+func (c *mockConn) SetDeadline(t time.Time) error {
+	c.deadline = t
+	return nil
+}
+
+func TestRunner_PacedDialerHappyEyeballsPinningAndPerHostDelay(t *testing.T) {
+	var dialAddrs []string
+	var dialTimes []time.Time
+
+	// Use real loopback listener for default Dialer test too.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	tcpPort := ln.Addr().(*net.TCPAddr).Port
+
+	// Part A: default Dialer (nil) against localhost loopback.
+	defaultRes := NewRunner(Config{
+		Concurrency:      1,
+		ProbeTimeout:     time.Second,
+		TargetTimeout:    2 * time.Second,
+		MaxProbesPerHost: 5,
+		Resolver: func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		},
+	}, map[model.Protocol]model.Prober{
+		model.ProtocolTLS: stubProber{fn: func(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult) {
+			for range 2 {
+				c, err := dial(ctx)
+				if err != nil {
+					t.Errorf("default dial failed: %v", err)
+					return
+				}
+				_ = c.Close()
+			}
+		}},
+	}).Run(context.Background(), []model.Target{
+		{Host: "localhost", Port: tcpPort, Protocol: model.ProtocolTLS, Source: "cli"},
+	})
+	if defaultRes[0].Error != nil {
+		t.Fatalf("defaultRes error: %+v", defaultRes[0].Error)
+	}
+	if defaultRes[0].ResolvedIP == "" {
+		t.Errorf("defaultRes[0].ResolvedIP is empty, want pinned IP")
+	}
+	if defaultRes[0].ProbesSent != 2 {
+		t.Errorf("defaultRes[0].ProbesSent = %d, want 2", defaultRes[0].ProbesSent)
+	}
+
+	// Part B: Happy Eyeballs pinning (probe #1 host:port -> pins conn.RemoteAddr() -> probes 2..3 resolved_ip:port) + PerHostDelay.
+	const perHostDelay = 30 * time.Millisecond
+	cfg := Config{
+		Concurrency:      1,
+		PerHostDelay:     perHostDelay,
+		ProbeTimeout:     time.Second,
+		TargetTimeout:    2 * time.Second,
+		MaxProbesPerHost: 10,
+		Resolver: func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("203.0.113.7")}, nil
+		},
+		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialAddrs = append(dialAddrs, addr)
+			dialTimes = append(dialTimes, time.Now())
+			return &mockConn{remoteAddr: &net.TCPAddr{IP: net.ParseIP("203.0.113.7"), Port: 443}}, nil
+		},
+	}
+
+	probers := map[model.Protocol]model.Prober{
+		model.ProtocolTLS: stubProber{fn: func(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult) {
+			for range 3 {
+				c, err := dial(ctx)
+				if err != nil {
+					t.Errorf("dial failed: %v", err)
+					return
+				}
+				_ = c.Close()
+			}
+		}},
+	}
+
+	results := NewRunner(cfg, probers).Run(context.Background(), []model.Target{
+		{Host: "dual.example.com", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+		{Host: "cohosted.example.com", Port: 8443, Protocol: model.ProtocolTLS, Source: "cli"},
+	})
+
+	if results[0].ResolvedIP != "203.0.113.7" {
+		t.Errorf("results[0].ResolvedIP = %q, want 203.0.113.7", results[0].ResolvedIP)
+	}
+	if results[0].ProbesSent != 3 || results[1].ProbesSent != 3 {
+		t.Errorf("ProbesSent = (%d, %d), want (3, 3)", results[0].ProbesSent, results[1].ProbesSent)
+	}
+	wantAddrs := []string{
+		"dual.example.com:443",
+		"203.0.113.7:443",
+		"203.0.113.7:443",
+		"cohosted.example.com:8443",
+		"203.0.113.7:8443",
+		"203.0.113.7:8443",
+	}
+	if len(dialAddrs) != len(wantAddrs) {
+		t.Fatalf("dialAddrs = %v, want %v", dialAddrs, wantAddrs)
+	}
+	for i := range wantAddrs {
+		if dialAddrs[i] != wantAddrs[i] {
+			t.Errorf("dialAddrs[%d] = %q, want %q", i, dialAddrs[i], wantAddrs[i])
+		}
+	}
+	for i := 1; i < len(dialTimes); i++ {
+		gap := dialTimes[i].Sub(dialTimes[i-1])
+		// Allow tiny timer jitter (2ms) while ensuring strict pacing across both targets sharing IP.
+		if gap < perHostDelay-2*time.Millisecond {
+			t.Errorf("dial gap[%d] = %v, want >= %v", i, gap, perHostDelay)
+		}
+	}
+}
+
+func TestRunner_ProbeBudgetAndSocketDeadline(t *testing.T) {
+	var dialedCount atomic.Int32
+	var conns []*mockConn
+
+	cfg := Config{
+		Concurrency:      1,
+		ProbeTimeout:     200 * time.Millisecond,
+		TargetTimeout:    500 * time.Millisecond,
+		MaxProbesPerHost: 2,
+		Resolver: func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("192.0.2.30")}, nil
+		},
+		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialedCount.Add(1)
+			c := &mockConn{remoteAddr: &net.TCPAddr{IP: net.ParseIP("192.0.2.30"), Port: 443}}
+			conns = append(conns, c)
+			return c, nil
+		},
+	}
+
+	var gotErr error
+	probers := map[model.Protocol]model.Prober{
+		model.ProtocolTLS: stubProber{fn: func(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult) {
+			// Probe 1: full ProbeTimeout (200ms), since TargetTimeout is 500ms.
+			c1, err := dial(ctx)
+			if err != nil {
+				t.Errorf("probe 1 failed: %v", err)
+				return
+			}
+			_ = c1.Close()
+
+			// Probe 2: caller passes shorter deadline (40ms < 200ms ProbeTimeout); conn.SetDeadline must clamp to it.
+			shortCtx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+			defer cancel()
+			before := time.Now()
+			c2, err := dial(shortCtx)
+			if err != nil {
+				t.Errorf("probe 2 failed: %v", err)
+				return
+			}
+			_ = c2.Close()
+			if dl := c2.(*mockConn).deadline; dl.IsZero() || dl.After(before.Add(100*time.Millisecond)) {
+				t.Errorf("probe 2 deadline = %v (before=%v), expected clamped <= ~40ms", dl, before)
+			}
+
+			// Probe 3: must fail with ErrProbeBudgetExceeded without dialing.
+			_, gotErr = dial(ctx)
+		}},
+	}
+
+	results := NewRunner(cfg, probers).Run(context.Background(), []model.Target{
+		{Host: "budget.example.com", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+	})
+
+	if !errors.Is(gotErr, model.ErrProbeBudgetExceeded) {
+		t.Errorf("probe 3 err = %v, want model.ErrProbeBudgetExceeded", gotErr)
+	}
+	if results[0].ProbesSent != 2 {
+		t.Errorf("ProbesSent = %d, want 2", results[0].ProbesSent)
+	}
+	if dialedCount.Load() != 2 {
+		t.Errorf("dialedCount = %d, want 2", dialedCount.Load())
+	}
+	if len(conns) != 2 || conns[0].deadline.IsZero() {
+		t.Errorf("probe 1 deadline not applied: conns=%v", conns)
+	}
+}
+
+func TestRunner_CircuitBreakerIsolationResetAndIgnoredErrors(t *testing.T) {
+	const targetIP = "192.0.2.40"
+
+	t.Run("3 strikes open circuit and isolate sibling port", func(t *testing.T) {
+		var port443Dials atomic.Int32
+		var port22Dials atomic.Int32
+
+		cfg := Config{
+			Concurrency:      1,
+			ProbeTimeout:     200 * time.Millisecond,
+			TargetTimeout:    2 * time.Second,
+			MaxProbesPerHost: 10,
+			Resolver: func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr(targetIP)}, nil
+			},
+			Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				_, port, _ := net.SplitHostPort(addr)
+				if port == "443" {
+					port443Dials.Add(1)
+					return nil, errors.New("connection refused")
+				}
+				port22Dials.Add(1)
+				return &mockConn{remoteAddr: &net.TCPAddr{IP: net.ParseIP(targetIP), Port: 22}}, nil
+			},
+		}
+
+		var got443Errs []error
+		var got22Err error
+		probers := map[model.Protocol]model.Prober{
+			model.ProtocolTLS: stubProber{fn: func(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult) {
+				for range 5 {
+					_, err := dial(ctx)
+					got443Errs = append(got443Errs, err)
+				}
+			}},
+			model.ProtocolSSH: stubProber{fn: func(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult) {
+				c, err := dial(ctx)
+				got22Err = err
+				if c != nil {
+					_ = c.Close()
+				}
+			}},
+		}
+
+		targets := []model.Target{
+			{Host: targetIP, Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+			{Host: targetIP, Port: 22, Protocol: model.ProtocolSSH, Source: "cli"},
+		}
+		NewRunner(cfg, probers).Run(context.Background(), targets)
+
+		if port443Dials.Load() != 3 {
+			t.Errorf("port443Dials = %d, want 3 (4th and 5th blocked by circuit breaker)", port443Dials.Load())
+		}
+		if len(got443Errs) != 5 || !errors.Is(got443Errs[3], model.ErrCircuitOpen) || !errors.Is(got443Errs[4], model.ErrCircuitOpen) {
+			t.Errorf("got443Errs = %v, want ErrCircuitOpen on attempts 4 and 5", got443Errs)
+		}
+		if got22Err != nil || port22Dials.Load() != 1 {
+			t.Errorf("sibling port 22 affected: err=%v dials=%d", got22Err, port22Dials.Load())
+		}
+	})
+
+	t.Run("reset on success and ignore context.Canceled and target timeout", func(t *testing.T) {
+		var dialAttempt atomic.Int32
+		cfg := Config{
+			Concurrency:      1,
+			ProbeTimeout:     200 * time.Millisecond,
+			TargetTimeout:    2 * time.Second,
+			MaxProbesPerHost: 20,
+			Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				n := dialAttempt.Add(1)
+				switch {
+				case n <= 2:
+					return nil, errors.New("dial fail 1-2")
+				case n == 3:
+					// Success resets breaker to 0.
+					return &mockConn{remoteAddr: &net.TCPAddr{IP: net.ParseIP(targetIP), Port: 443}}, nil
+				case n == 4:
+					// Simulate Dialer returning context.Canceled (should not strike).
+					return nil, context.Canceled
+				case n <= 6:
+					// 2 more real dial failures (total consecutive = 2, still < 3).
+					return nil, errors.New("dial fail after reset")
+				default:
+					return &mockConn{remoteAddr: &net.TCPAddr{IP: net.ParseIP(targetIP), Port: 443}}, nil
+				}
+			},
+		}
+
+		var errs []error
+		probers := map[model.Protocol]model.Prober{
+			model.ProtocolTLS: stubProber{fn: func(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult) {
+				for i := range 7 {
+					if i == 4 {
+						// Also test caller deadline expiry (TargetTimeout simulation) does not strike.
+						expiredCtx, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Millisecond))
+						_, _ = dial(expiredCtx)
+						cancel()
+					}
+					c, err := dial(ctx)
+					errs = append(errs, err)
+					if c != nil {
+						_ = c.Close()
+					}
+				}
+			}},
+		}
+
+		NewRunner(cfg, probers).Run(context.Background(), []model.Target{
+			{Host: targetIP, Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+		})
+
+		// Attempt 7 (index 6) should succeed because breaker reset on attempt 3 and ignored cancellation/deadline.
+		if len(errs) != 7 || errs[6] != nil {
+			t.Errorf("attempt 7 err = %v (all=%v), want nil (circuit should NOT be open)", errs[6], errs)
+		}
+	})
+}
+
+func TestRunner_ContextCancellationAndEdgeCases(t *testing.T) {
+	// Empty targets returns empty slice without panic.
+	if got := NewRunner(Config{}, nil).Run(context.Background(), nil); len(got) != 0 {
+		t.Fatalf("empty targets len = %d, want 0", len(got))
+	}
+
+	// Missing prober records protocol_error without panic.
+	resMissing := NewRunner(Config{Concurrency: 1}, map[model.Protocol]model.Prober{}).Run(
+		context.Background(),
+		[]model.Target{{Host: "192.0.2.1", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"}},
+	)
+	if resMissing[0].Error == nil || resMissing[0].Error.Code != "protocol_error" {
+		t.Errorf("missing prober Error = %+v, want protocol_error", resMissing[0].Error)
+	}
+
+	// Context cancellation wakes waiting scheduler and PerHostDelay promptly.
+	ctx, cancel := context.WithCancel(context.Background())
+	firstStarted := make(chan struct{})
+	cfg := Config{
+		Concurrency:      1,
+		PerHostDelay:     5 * time.Second,
+		ProbeTimeout:     time.Second,
+		TargetTimeout:    5 * time.Second,
+		MaxProbesPerHost: 5,
+		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return &mockConn{remoteAddr: &net.TCPAddr{IP: net.ParseIP("192.0.2.77"), Port: 443}}, nil
+		},
+	}
+	probers := map[model.Protocol]model.Prober{
+		model.ProtocolTLS: stubProber{fn: func(pCtx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult) {
+			if target.Port == 443 {
+				close(firstStarted)
+			}
+			// First probe succeeds; second probe blocks in PerHostDelay until cancelled.
+			c, err := dial(pCtx)
+			if err != nil {
+				out.Error = &model.EndpointError{Code: "dial_error", Stage: "tls_handshake", Message: err.Error()}
+				return
+			}
+			_ = c.Close()
+			_, err = dial(pCtx)
+			if err != nil {
+				out.Error = &model.EndpointError{Code: "dial_error", Stage: "tls_handshake", Message: err.Error()}
+			}
+		}},
+	}
+
+	targets := []model.Target{
+		{Host: "192.0.2.77", Port: 443, Protocol: model.ProtocolTLS, Source: "cli"},
+		{Host: "192.0.2.77", Port: 8443, Protocol: model.ProtocolTLS, Source: "cli"},
+	}
+
+	go func() {
+		<-firstStarted
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	results := NewRunner(cfg, probers).Run(ctx, targets)
+	elapsed := time.Since(start)
+	if elapsed > time.Second {
+		t.Fatalf("Run took %v after cancel, want < 1s", elapsed)
+	}
+	for i, r := range results {
+		if r.Error == nil {
+			t.Errorf("results[%d].Error = nil, want cancellation error", i)
+		}
+	}
+}

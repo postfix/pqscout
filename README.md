@@ -1,0 +1,214 @@
+# pqscout
+
+[![CI](https://github.com/postfix/pqscout/actions/workflows/ci.yml/badge.svg)](https://github.com/postfix/pqscout/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/postfix/pqscout)](https://github.com/postfix/pqscout/releases)
+[![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go)](https://go.dev/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
+**`pqscout`** is a fast, single-binary Go CLI tool for assessing **Post-Quantum Cryptography (PQC)** readiness across an organization's external or internal perimeter. It probes explicitly supplied **TLS / SSL-VPN**, **TCP STARTTLS** (`smtp`, `imap`, `pop3`, `ldap`, `ftp`), **SSH**, and **IPsec IKEv2 / IKEv1** (`ike://`, `ike-natt://`) endpoints — with zero external runtime binaries — and grades every endpoint against **NIST IR 8547**, **NSA CNSA 2.0**, **BSI/ANSSI**, or custom YAML/JSON policies.
+
+---
+
+## Highlights
+
+- **Multi-protocol perimeter coverage**
+  - **TLS & SSL-VPNs** (`tls://`, `https://`, `smtps://`, `imaps://`, `pop3s://`, `ldaps://`, `ftps://`): TLS 1.3–1.0 version & cipher enumeration, hybrid/pure ML-KEM key-exchange detection (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `MLKEM512/768/1024`), preference detection, and full X.509 certificate chain & OID inspection (including FIPS 204 **ML-DSA** and FIPS 205 **SLH-DSA** OIDs).
+  - **TCP STARTTLS** (`smtp`, `imap`, `pop3`, `ldap`, `ftp`): Native protocol upgrades followed by full TLS/PQC/X.509 inspection.
+  - **SSH** (`ssh://`): Unauthenticated `KEXINIT` and host-key / OpenSSH host-certificate inspection (`mlkem768x25519-sha256`, `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`, `sntrup761x25519-sha512`, RSA/ECDSA/Ed25519/PQC host keys, certificate lifetimes).
+  - **IPsec VPN Gateways** (`ike://` UDP/500 & `ike-natt://` UDP/4500): Unauthenticated IKEv2 `IKE_SA_INIT` probing (with transparent RFC 7296 `COOKIE` and `INVALID_KE_PAYLOAD` retries), RFC 9370 `ADDKE1` / pure **ML-KEM-1024 / 768 / 512** detection, RFC 8784 `USE_PPK` detection, classical cipher/DH/PRF/integrity checks, and legacy **IKEv1** detection.
+- **Executive-ready terminal view + complete JSON output**: Default `table` and `markdown` outputs display a **0–100 Risk Score** and **1–2 plain-English sentences** describing the risk and next migration step, while `--format json` / `--json-out` exports every cipher, group, certificate, key, and split policy dimension (`schema_version: "1.0"`).
+- **Safe at perimeter scale (thousands of hosts)**: Bounded DNS pre-resolution, IP-lane fairness (`<= 1` active target per IP), per-IP pacing, per-target probe budgets, and 3-strike dial circuit breakers.
+- **Zero external dependencies at runtime**: Static `CGO_ENABLED=0` binary — no `openssl`, `nmap`, `sslyze`, or `ike-scan` required.
+
+---
+
+## Installation
+
+### Prebuilt Binaries (Recommended)
+Download the latest static binary for Linux, macOS, or Windows from [GitHub Releases](https://github.com/postfix/pqscout/releases), verify against `SHA256SUMS.txt`, and unpack:
+
+```bash
+tar -xzf pqscout_v0.1.0_linux_amd64.tar.gz
+./pqscout --version
+```
+
+### Install with Go (Go 1.26+)
+```bash
+go install github.com/postfix/pqscout/cmd/pqscout@latest
+```
+
+### Build from Source
+```bash
+git clone https://github.com/postfix/pqscout.git
+cd pqscout
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=dev" -o bin/pqscout ./cmd/pqscout
+```
+
+---
+
+## Quick Start
+
+```bash
+# Scan a single HTTPS endpoint (concise Risk Score + summary on stdout)
+pqscout example.com
+
+# Scan mixed TLS, IPsec VPN, SSH, and SMTP STARTTLS endpoints and save full JSON details
+pqscout https://vpn.example.com ike://vpn.example.com ssh://bastion.example.com smtp://mail.example.com:587 --json-out report.json
+
+# Audit under NSA CNSA 2.0 policy
+pqscout --policy cnsa2 https://example.com ike://vpn.example.com --json-out cnsa2-report.json
+
+# Scan an inventory file at high speed (thousands of hosts)
+pqscout --targets perimeter.txt --concurrency 128 --timeout 3s --per-host-delay 10ms --json-out perimeter.json --md-out perimeter.md
+
+# Import targets directly from an nmap XML scan (TCP + UDP 500/4500)
+pqscout --nmap-xml perimeter.xml --policy nist --json-out nmap-pqc.json
+```
+
+### Example Terminal Output
+```text
+PQC Perimeter Assessment Report
+Policy: nist (base: nist) | Tool: v0.1.0 | Scanned: 2026-12-10T08:35:48Z | Duration: 801ms
+Summary: Total=1 Errored=0 Truncated=0 | Risk: critical=0 high=0 medium=0 low=1 unknown=0
+
+Endpoint          Protocol  Risk          Risk Summary
+--------          --------  ----          ------------
+example.com:443   tls       LOW (10/100)  Supports approved PQC key exchange (X25519MLKEM768), protecting TLS 1.3 sessions against harvest-now-decrypt-later attacks. Certificates are valid through 2027-02-21 using classical authentication, and TLS 1.2 remains enabled for legacy clients without PQC protection.
+```
+
+All detailed cryptographic observations (TLS versions, every accepted cipher suite, every supported classical/PQC named group, full X.509 certificate chain with OIDs and fingerprints, SSH `KEXINIT` + host keys/certs, IKEv2 proposals + ML-KEM/PPK/IKEv1 flags, and split dimension grades) are written to `--json-out` or `--format json`.
+
+---
+
+## Built-in Policy Profiles
+
+| Policy (`--policy`) | Intended Standard | TLS PQC KEX | SSH PQC KEX | IPsec/IKEv2 PQC | Auth / Key Minimums & Expiry Cutoffs | Classical Hygiene |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`nist`** *(default)* | NIST IR 8547 (Commercial / Enterprise) | `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `MLKEM768`, `MLKEM1024` (`MLKEM512` = warn) | `mlkem768x25519-sha256`, `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`, `sntrup761*` | `ML-KEM-768`, `ML-KEM-1024` (`ML-KEM-512` & RFC 8784 `USE_PPK` = warn) | RSA >= 2048, ECC >= 256, EdDSA allowed; warn > `2030-12-31`, fail > `2035-12-31` | Min TLS 1.2 (warns if TLS 1.3 missing); fails TLS 1.0/1.1, RC4/3DES/NULL/SHA1/MD5; IKEv1 alongside IKEv2 = warn |
+| **`cnsa2`** | NSA CNSA 2.0 (National Security Systems) | `SecP384r1MLKEM1024`, `MLKEM1024` only | `mlkem1024nistp384-sha384` only | `ML-KEM-1024` only (`USE_PPK` = fail) | RSA >= 3072, ECC >= 384, **EdDSA disallowed**; warn > `2028-12-31`, fail > `2030-12-31` | **Min TLS 1.3**, `TLS_AES_256_GCM_SHA384` only; SSH AES-256 + SHA2-384/512 only; IKEv2 `AES-256-GCM-16` only; **any IKEv1 = fail** |
+| **`bsi-anssi`** | BSI TR-02102 / ANSSI (Hybrid-Mandatory EU) | Hybrid only: `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024` | `mlkem768*`, `mlkem1024*`, `sntrup761*` | `ML-KEM-768`, `ML-KEM-1024` (`USE_PPK` = warn) | RSA >= 2048 (warn < 3072), ECC >= 256, EdDSA allowed; warn > `2030-12-31`, fail > `2035-12-31` | Min TLS 1.2; warns on any TLS 1.2 CBC, `TLS_RSA_*` KEX, IKEv2 CBC, or dual IKEv1 |
+
+### Risk Score Scale (`0–100`)
+Each endpoint is scored across three independent dimensions (`KEX/HNDL` up to 50 pts + `Auth/Lifetime` up to 25 pts + `Classical Hygiene` up to 25 pts):
+- **`LOW (0–20)`**: Approved PQC key exchange active; only minor migration posture notes (e.g., classical cert auth, legacy TLS 1.2 fallback, or out-of-band IPsec `IKE_AUTH` cert check).
+- **`MEDIUM (21–45)`**: Partial PQC protection (e.g., PQC group supported but not preferred, `ML-KEM-512` / RFC 8784 `USE_PPK` interim mitigation, or scan truncated).
+- **`HIGH (46–74)`**: Exposed to harvest-now-decrypt-later (HNDL) attacks — no policy-approved PQC key exchange.
+- **`CRITICAL (75–100)`**: HNDL-exposed plus severe auth/hygiene defects (expired/weak certs, TLS 1.0/1.1, weak ciphers/DH/hashes, plaintext STARTTLS, or IKEv1-only).
+- **`UNKNOWN (-1)`**: Unreachable, DNS failure, timeout, or protocol error.
+
+---
+
+## Target Inputs
+
+### 1. Direct CLI Arguments
+Flags may appear before, between, or after targets (use `--` to terminate flag parsing):
+- Schemeless host: `example.com` (defaults to `tls` on port `443`), `bastion.example.com:22` (`ssh`), `vpn.example.com:500` (`ike`), `vpn.example.com:4500` (`ike-natt`)
+- Explicit URIs: `https://`, `tls://`, `smtps://`, `imaps://`, `pop3s://`, `ldaps://`, `ftps://`, `smtp://`, `imap://`, `pop3://`, `ldap://`, `ftp://`, `ssh://`, `ike://`, `ikev2://`, `ipsec://`, `ike-natt://`
+- Explicit SNI override for IP/virtual-host targets: `tls://203.0.113.10:443?sni=api.example.com`
+
+*(CIDR ranges and wildcard hostnames are intentionally rejected to keep scans strictly scoped to explicit assets.)*
+
+### 2. Target Inventory File (`--targets`)
+```text
+# Comments and blank lines are ignored.
+# Supports URIs or columns: host[:port] [protocol] [sni]
+https://www.example.com
+203.0.113.10:443 tls api.example.com
+mail.example.com:587 smtp
+ldap.example.com ldaps
+ssh://bastion.example.com:2222
+ike://vpn.example.com
+ike-natt://vpn.example.com:4500
+```
+
+### 3. Nmap XML Import (`--nmap-xml`)
+Imports open TCP services (`https`, `https-alt`, `tunnel="ssl"`, `smtps`, `imaps`, `pop3s`, `ldaps`, `ftps`, `smtp`, `submission`, `imap`, `pop3`, `ldap`, `ftp`, `ssh`) and open UDP IPsec ports (`500/isakmp`, `4500/nat-t-ike`) from `nmap -oX` files (up to `64 MiB`), automatically deriving SNI from `<hostname type="user">` or PTR records for TLS-family ports.
+
+---
+
+## Custom Policy Override (`--policy-file`)
+
+Supply a YAML 1.2 or JSON file (`1 MiB` max; unknown fields are rejected strictly). Any omitted field inherits from `base` (which defaults to `--policy`):
+
+```yaml
+name: corp-2029
+base: nist
+kex:
+  approved_tls_groups: ["X25519MLKEM768", "SecP384r1MLKEM1024"]
+  approved_ike_pqc: ["ML-KEM-768", "ML-KEM-1024"]
+  require_hybrid: true
+auth_lifetime:
+  warn_expiry_after: "2028-12-31"
+  fail_expiry_after: "2030-12-31"
+  fail_on_untrusted_chain: true
+classical_hygiene:
+  fail_ikev1: true
+```
+
+---
+
+## CLI Flags
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--targets` | `""` | Path to newline-delimited target file (`1 MiB` max). |
+| `--nmap-xml` | `""` | Path to `nmap -oX` XML file (`64 MiB` max). |
+| `--policy` | `nist` | Built-in policy profile: `nist`, `cnsa2`, or `bsi-anssi`. |
+| `--policy-file` | `""` | Custom YAML or JSON policy override file (`1 MiB` max). |
+| `--ca-bundle` | `""` | PEM CA bundle replacing system roots for X.509 trust verification (`1 MiB` max). |
+| `--ehlo-host` | `pqscout.local` | FQDN sent in SMTP `EHLO` during STARTTLS upgrades. |
+| `--format` | `table` | Stdout format: `table` (concise Risk Score + summary), `markdown`, or `json` (full details). |
+| `--json-out` | `""` | Write canonical JSON (`schema_version: "1.0"`) report with full details to file. |
+| `--md-out` | `""` | Write Markdown summary report to file. |
+| `--concurrency` | `16` | Maximum concurrent worker goroutines (`> 0`; at most 1 active target per IP lane). |
+| `--per-host-delay` | `25ms` | Minimum delay between consecutive probes to the same resolved IP (`>= 0`). |
+| `--timeout` | `5s` | Absolute per-probe socket deadline (`> 0`). |
+| `--target-timeout` | `60s` | Per-target wall-clock deadline starting upon IP-lane acquisition (`> 0`). |
+| `--max-probes-per-host` | `120` | Maximum probe connections per target (`> 0`). |
+| `--fail-on-warn` | `false` | Exit `1` when any endpoint's overall grade is `warn`. |
+| `--version` | `false` | Print tool version and exit `0`. |
+
+---
+
+## Exit Codes
+
+- **`0`**: All targets completed cleanly without transport/truncation errors and passed policy (`warn` allowed unless `--fail-on-warn` is set).
+- **`1`**: All targets completed cleanly, and at least one endpoint graded `fail`, `unknown`, or (`warn` with `--fail-on-warn`).
+- **`2`**: One or more targets encountered a transport/timeout/truncation error, or execution was cancelled by `SIGINT`/`SIGTERM` (takes precedence over `1`).
+- **`3`**: Invalid CLI flags, invalid/empty targets, unreadable CA/policy file, or output-file write error.
+
+---
+
+## Protocol Notes & Scope
+
+- **Unauthenticated & passive**: `pqscout` never authenticates to SSH, SMTP/IMAP/POP3/LDAP/FTP, or IPsec gateways.
+- **IPsec gateway certificates**: By protocol design (RFC 7296), IKEv2 sends the responder's X.509 certificate encrypted inside `IKE_AUTH` rather than `IKE_SA_INIT`. Unauthenticated perimeter scanning audits IKEv2 PQC KEX (RFC 9370 ML-KEM / RFC 8784 PPK), classical ciphers/DH/hashes, and legacy IKEv1; IPsec gateway certificates should be audited out-of-band via PKI/config inventory.
+- **Out of scope**: DTLS-only UDP VPN transports, WireGuard, OpenVPN-UDP, and automatic subnet/CIDR discovery.
+
+---
+
+## Architecture & Development
+
+Pipeline: `Load (targets) -> Scan (scanner + tlsprobe/starttls/certinspect/sshprobe/ikeprobe) -> Evaluate (policy) -> Render (report)`.
+
+- Detailed design specification: [docs/designs/pqc-perimeter-assessment.md](./docs/designs/pqc-perimeter-assessment.md)
+
+### Local Verification
+```bash
+# Static binary build
+CGO_ENABLED=0 go build -o bin/pqscout ./cmd/pqscout
+
+# Static analysis
+go vet ./...
+
+# Full test suite (in-process loopback TLS, STARTTLS, SSH, and UDP IKEv2/IKEv1 servers)
+go test -count=1 -race -cover ./...
+```
+
+### Creating a Release
+Pushing a semantic version tag (e.g., `v0.1.0`) triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml), which runs `go vet` + `go test -race`, cross-compiles static `CGO_ENABLED=0` binaries for Linux, macOS, and Windows (`amd64` + `arm64`), generates `SHA256SUMS.txt`, and publishes a GitHub Release automatically:
+
+```bash
+git tag -a v0.1.0 -m "Release v0.1.0"
+git push origin v0.1.0
+```

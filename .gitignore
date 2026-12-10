@@ -1,0 +1,18 @@
+# Build artifacts & releases
+bin/
+dist/
+/pqscout
+/pqscout.exe
+
+# Scan outputs & coverage
+report.json
+report.md
+*.out
+coverage.txt
+
+# Local scratch & editor files
+.scratch/
+.DS_Store
+.idea/
+.vscode/
+*.swp

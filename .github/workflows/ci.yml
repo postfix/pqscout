@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build, Vet & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Static analysis (go vet)
+        run: go vet ./...
+
+      - name: Run test suite with race detector
+        run: go test -count=1 -race -cover ./...
+
+      - name: Verify static binary build
+        run: CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=ci" -o bin/pqscout ./cmd/pqscout
+
+      - name: Smoke check binary
+        run: |
+          ./bin/pqscout --version
+          ./bin/pqscout --help
