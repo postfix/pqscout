@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -219,10 +220,45 @@ func (r *Runner) Run(ctx context.Context, targets []model.Target) []model.Endpoi
 	return results
 }
 
+func isTerminalWriter(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok || f == nil {
+		return false
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
+}
+
+type progressLineWriter struct {
+	w   io.Writer
+	tty bool
+}
+
+func (p progressLineWriter) write(final bool, format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	if p.tty {
+		if final {
+			_, _ = fmt.Fprintf(p.w, "\r\033[2K%s\n", msg)
+			return
+		}
+		_, _ = fmt.Fprintf(p.w, "\r\033[2K%s", msg)
+		return
+	}
+	_, _ = fmt.Fprintf(p.w, "%s\n", msg)
+}
+
 func startProgressReporter(w io.Writer, total int64, completed *atomic.Int64, interval time.Duration) func() {
+	return startProgressReporterWithMode(w, isTerminalWriter(w), total, completed, interval)
+}
+
+func startProgressReporterWithMode(w io.Writer, tty bool, total int64, completed *atomic.Int64, interval time.Duration) func() {
 	if interval <= 0 {
 		interval = defaultProgressInterval
 	}
+	pw := progressLineWriter{w: w, tty: tty}
 	start := time.Now()
 	done := make(chan struct{})
 	var wg sync.WaitGroup
@@ -249,7 +285,7 @@ func startProgressReporter(w io.Writer, total int64, completed *atomic.Int64, in
 					eta := time.Duration(rem / rate * float64(time.Second))
 					etaStr = formatProgressDuration(eta)
 				}
-				_, _ = fmt.Fprintf(w, "[scan] %d/%d (%.1f%%, %.1f/s, ETA %s)\n", doneCount, total, pct, rate, etaStr)
+				pw.write(false, "[scan] %d/%d (%.1f%%, %.1f/s, ETA %s)", doneCount, total, pct, rate, etaStr)
 			case <-done:
 				doneCount := completed.Load()
 				elapsed := time.Since(start)
@@ -257,7 +293,7 @@ func startProgressReporter(w io.Writer, total int64, completed *atomic.Int64, in
 				if elapsed > 0 {
 					rate = float64(doneCount) / elapsed.Seconds()
 				}
-				_, _ = fmt.Fprintf(w, "[scan] completed %d/%d endpoints in %s (%.1f/s)\n", doneCount, total, formatProgressDuration(elapsed), rate)
+				pw.write(true, "[scan] completed %d/%d endpoints in %s (%.1f/s)", doneCount, total, formatProgressDuration(elapsed), rate)
 				return
 			}
 		}

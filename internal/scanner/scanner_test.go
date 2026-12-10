@@ -7,6 +7,8 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -906,6 +908,9 @@ func TestRunner_ProgressAndCompletion(t *testing.T) {
 	}
 
 	out := progress.String()
+	if strings.ContainsAny(out, "\r\x1b") {
+		t.Errorf("non-TTY progress output must not contain CR or ANSI escapes:\n%q", out)
+	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	if len(lines) < 2 {
 		t.Fatalf("expected >= 2 progress lines (periodic + completion), got %d:\n%s", len(lines), out)
@@ -932,5 +937,129 @@ func TestRunner_ProgressAndCompletion(t *testing.T) {
 	NewRunner(Config{Progress: &emptyBuf, ProgressInterval: 10 * time.Millisecond}, probers).Run(context.Background(), nil)
 	if emptyBuf.Len() != 0 {
 		t.Errorf("expected empty progress for 0 targets, got %q", emptyBuf.String())
+	}
+}
+
+func TestIsTerminalWriter(t *testing.T) {
+	var buf bytes.Buffer
+	if isTerminalWriter(&buf) {
+		t.Errorf("isTerminalWriter(bytes.Buffer) = true, want false")
+	}
+	if isTerminalWriter(nil) {
+		t.Errorf("isTerminalWriter(nil) = true, want false")
+	}
+	var nilFile *os.File
+	if isTerminalWriter(nilFile) {
+		t.Errorf("isTerminalWriter((*os.File)(nil)) = true, want false")
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer func() {
+		_ = r.Close()
+		_ = w.Close()
+	}()
+	if isTerminalWriter(w) {
+		t.Errorf("isTerminalWriter(pipe) = true, want false")
+	}
+
+	tmpPath := filepath.Join(t.TempDir(), "progress.log")
+	f, err := os.Create(tmpPath)
+	if err != nil {
+		t.Fatalf("os.Create: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	if isTerminalWriter(f) {
+		t.Errorf("isTerminalWriter(regular file) = true, want false")
+	}
+
+	if err := f.Close(); err == nil && isTerminalWriter(f) {
+		t.Errorf("isTerminalWriter(closed file) = true, want false")
+	}
+}
+
+func TestProgressLineWriter_TTYAndNonTTY(t *testing.T) {
+	t.Run("tty", func(t *testing.T) {
+		var buf bytes.Buffer
+		pw := progressLineWriter{w: &buf, tty: true}
+		pw.write(false, "[scan] 1/4 (25.0%%, 10.0/s, ETA 300ms)")
+		pw.write(false, "[scan] 2/4 (50.0%%, 10.0/s, ETA 200ms)")
+		pw.write(true, "[scan] completed 4/4 endpoints in 400ms (10.0/s)")
+
+		want := "\r\033[2K[scan] 1/4 (25.0%, 10.0/s, ETA 300ms)" +
+			"\r\033[2K[scan] 2/4 (50.0%, 10.0/s, ETA 200ms)" +
+			"\r\033[2K[scan] completed 4/4 endpoints in 400ms (10.0/s)\n"
+		if got := buf.String(); got != want {
+			t.Errorf("tty output mismatch:\ngot:  %q\nwant: %q", got, want)
+		}
+	})
+
+	t.Run("non-tty", func(t *testing.T) {
+		var buf bytes.Buffer
+		pw := progressLineWriter{w: &buf, tty: false}
+		pw.write(false, "[scan] 1/4 (25.0%%, 10.0/s, ETA 300ms)")
+		pw.write(true, "[scan] completed 4/4 endpoints in 400ms (10.0/s)")
+
+		got := buf.String()
+		if strings.ContainsAny(got, "\r\x1b") {
+			t.Errorf("non-tty output must not contain CR or ANSI escapes: %q", got)
+		}
+		want := "[scan] 1/4 (25.0%, 10.0/s, ETA 300ms)\n[scan] completed 4/4 endpoints in 400ms (10.0/s)\n"
+		if got != want {
+			t.Errorf("non-tty output mismatch:\ngot:  %q\nwant: %q", got, want)
+		}
+	})
+}
+
+type notifyWriter struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	ch  chan struct{}
+}
+
+func (nw *notifyWriter) Write(p []byte) (int, error) {
+	nw.mu.Lock()
+	n, err := nw.buf.Write(p)
+	nw.mu.Unlock()
+	select {
+	case nw.ch <- struct{}{}:
+	default:
+	}
+	return n, err
+}
+
+func (nw *notifyWriter) String() string {
+	nw.mu.Lock()
+	defer nw.mu.Unlock()
+	return nw.buf.String()
+}
+
+func TestStartProgressReporter_TTY(t *testing.T) {
+	nw := &notifyWriter{ch: make(chan struct{}, 1)}
+	var completed atomic.Int64
+	stop := startProgressReporterWithMode(nw, true, 4, &completed, 10*time.Millisecond)
+	select {
+	case <-nw.ch:
+	case <-time.After(2 * time.Second):
+		stop()
+		t.Fatal("timed out waiting for periodic progress tick")
+	}
+	completed.Store(4)
+	stop()
+
+	out := nw.String()
+	if !strings.HasPrefix(out, "\r\033[2K[scan] ") {
+		t.Fatalf("expected TTY output to start with CR+EL2+[scan], got %q", out)
+	}
+	if !strings.Contains(out, ", ETA ") {
+		t.Errorf("expected periodic TTY tick with ETA in %q", out)
+	}
+	if strings.Count(out, "\n") != 1 || !strings.HasSuffix(out, "\n") {
+		t.Errorf("expected exactly one trailing newline in TTY mode, got %q", out)
+	}
+	if !strings.Contains(out, "\r\033[2K[scan] completed 4/4 endpoints in ") {
+		t.Errorf("missing TTY completion line in %q", out)
 	}
 }

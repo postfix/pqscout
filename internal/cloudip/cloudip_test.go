@@ -8,8 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -730,6 +733,9 @@ func TestEnrichEndpointsWithOptions_Progress(t *testing.T) {
 	})
 
 	out := progress.String()
+	if strings.ContainsAny(out, "\r\x1b") {
+		t.Errorf("non-TTY progress output must not contain CR or ANSI escapes:\n%q", out)
+	}
 	for _, want := range []string{
 		"[enrich] resolving CNAME for 3 hostname(s)...",
 		"[enrich] resolving PTR for 1 IP(s)...",
@@ -743,5 +749,129 @@ func TestEnrichEndpointsWithOptions_Progress(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("progress output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestIsTerminalWriter(t *testing.T) {
+	var buf bytes.Buffer
+	if isTerminalWriter(&buf) {
+		t.Errorf("isTerminalWriter(bytes.Buffer) = true, want false")
+	}
+	if isTerminalWriter(nil) {
+		t.Errorf("isTerminalWriter(nil) = true, want false")
+	}
+	var nilFile *os.File
+	if isTerminalWriter(nilFile) {
+		t.Errorf("isTerminalWriter((*os.File)(nil)) = true, want false")
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer func() {
+		_ = r.Close()
+		_ = w.Close()
+	}()
+	if isTerminalWriter(w) {
+		t.Errorf("isTerminalWriter(pipe) = true, want false")
+	}
+
+	tmpPath := filepath.Join(t.TempDir(), "progress.log")
+	f, err := os.Create(tmpPath)
+	if err != nil {
+		t.Fatalf("os.Create: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	if isTerminalWriter(f) {
+		t.Errorf("isTerminalWriter(regular file) = true, want false")
+	}
+
+	if err := f.Close(); err == nil && isTerminalWriter(f) {
+		t.Errorf("isTerminalWriter(closed file) = true, want false")
+	}
+}
+
+func TestProgressLineWriter_TTYAndNonTTY(t *testing.T) {
+	t.Run("tty", func(t *testing.T) {
+		var buf bytes.Buffer
+		pw := progressLineWriter{w: &buf, tty: true}
+		pw.write(false, "[enrich] HTTP headers 1/3 (33.3%%, 10.0/s, ETA 200ms)")
+		pw.write(false, "[enrich] HTTP headers 2/3 (66.7%%, 10.0/s, ETA 100ms)")
+		pw.write(true, "[enrich] completed HTTP headers 3/3 in 300ms (10.0/s)")
+
+		want := "\r\033[2K[enrich] HTTP headers 1/3 (33.3%, 10.0/s, ETA 200ms)" +
+			"\r\033[2K[enrich] HTTP headers 2/3 (66.7%, 10.0/s, ETA 100ms)" +
+			"\r\033[2K[enrich] completed HTTP headers 3/3 in 300ms (10.0/s)\n"
+		if got := buf.String(); got != want {
+			t.Errorf("tty output mismatch:\ngot:  %q\nwant: %q", got, want)
+		}
+	})
+
+	t.Run("non-tty", func(t *testing.T) {
+		var buf bytes.Buffer
+		pw := progressLineWriter{w: &buf, tty: false}
+		pw.write(false, "[enrich] HTTP headers 1/3 (33.3%%, 10.0/s, ETA 200ms)")
+		pw.write(true, "[enrich] completed HTTP headers 3/3 in 300ms (10.0/s)")
+
+		got := buf.String()
+		if strings.ContainsAny(got, "\r\x1b") {
+			t.Errorf("non-tty output must not contain CR or ANSI escapes: %q", got)
+		}
+		want := "[enrich] HTTP headers 1/3 (33.3%, 10.0/s, ETA 200ms)\n[enrich] completed HTTP headers 3/3 in 300ms (10.0/s)\n"
+		if got != want {
+			t.Errorf("non-tty output mismatch:\ngot:  %q\nwant: %q", got, want)
+		}
+	})
+}
+
+type enrichNotifyWriter struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	ch  chan struct{}
+}
+
+func (nw *enrichNotifyWriter) Write(p []byte) (int, error) {
+	nw.mu.Lock()
+	n, err := nw.buf.Write(p)
+	nw.mu.Unlock()
+	select {
+	case nw.ch <- struct{}{}:
+	default:
+	}
+	return n, err
+}
+
+func (nw *enrichNotifyWriter) String() string {
+	nw.mu.Lock()
+	defer nw.mu.Unlock()
+	return nw.buf.String()
+}
+
+func TestStartEnrichProgressReporter_TTY(t *testing.T) {
+	nw := &enrichNotifyWriter{ch: make(chan struct{}, 1)}
+	var completed atomic.Int64
+	stop := startEnrichProgressReporterWithMode(nw, true, 3, &completed, 10*time.Millisecond)
+	select {
+	case <-nw.ch:
+	case <-time.After(2 * time.Second):
+		stop()
+		t.Fatal("timed out waiting for periodic enrich progress tick")
+	}
+	completed.Store(3)
+	stop()
+
+	out := nw.String()
+	if !strings.HasPrefix(out, "\r\033[2K[enrich] HTTP headers ") {
+		t.Fatalf("expected TTY output to start with CR+EL2+[enrich] HTTP headers, got %q", out)
+	}
+	if !strings.Contains(out, ", ETA ") {
+		t.Errorf("expected periodic TTY tick with ETA in %q", out)
+	}
+	if strings.Count(out, "\n") != 1 || !strings.HasSuffix(out, "\n") {
+		t.Errorf("expected exactly one trailing newline in TTY mode, got %q", out)
+	}
+	if !strings.Contains(out, "\r\033[2K[enrich] completed HTTP headers 3/3 in ") {
+		t.Errorf("missing TTY completion line in %q", out)
 	}
 }
