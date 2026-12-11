@@ -15,34 +15,42 @@ const (
 )
 
 type endpointFindings struct {
-	targetTLSGroup      string
-	targetSSHKEX        string
-	targetIKEPQC        string
-	starttlsUnsupported bool
-	kexFail             bool
-	kexWarn             bool
-	pqcNotPreferred     bool
-	purePQCRejected     bool
-	deprecatedTLS       []string // e.g. SSL 3.0, TLS 1.0, TLS 1.1
-	legacyTLS12Blocked  bool     // TLS 1.2 accepted when policy requires TLS 1.3
-	missingTLS13        bool
-	weakTLSCiphers      []string
-	certUntrusted       bool
-	certExpired         bool
-	certWeakAuth        bool
-	certExpiryCutoff    bool
-	certIsPQC           bool
-	hasTLS12Fallback    bool
-	sshWeakKEX          bool
-	sshWeakCiphersMACs  bool
-	sshWeakHostKey      bool
-	sshCertLifetime     bool
-	ikev1Only           bool
-	ikev1Enabled        bool
-	ikeWeakParams       bool
-	ikePPKOnly          bool
-	truncated           bool
-	isCompliant         bool
+	targetTLSGroup               string
+	targetSSHKEX                 string
+	targetIKEPQC                 string
+	caIssuer                     string
+	starttlsUnsupported          bool
+	kexPass                      bool
+	kexFail                      bool
+	kexWarn                      bool
+	pqcNotPreferred              bool
+	purePQCRejected              bool
+	deprecatedTLS                []string // e.g. SSL 3.0, TLS 1.0, TLS 1.1
+	legacyTLS12Blocked           bool     // TLS 1.2 accepted when policy requires TLS 1.3
+	missingTLS13                 bool
+	weakTLSCiphers               []string
+	hasOtherClassicalTLSDefects  bool
+	certUntrusted                bool
+	certExpired                  bool
+	certWeakAuth                 bool
+	leafCertExpiryCutoff         bool
+	intermediateCertExpiryCutoff bool
+	certIsPQC                    bool
+	hasTLS12Fallback             bool
+	sshWeakKEX                   bool
+	sshWeakCiphersMACs           bool
+	sshWeakHostKey               bool
+	sshCertLifetime              bool
+	ikev1Only                    bool
+	ikev1Enabled                 bool
+	ikeWeakParams                bool
+	ikePPKOnly                   bool
+	truncated                    bool
+	isCompliant                  bool
+}
+
+func (f endpointFindings) hasTLSClassicalDefects() bool {
+	return len(f.deprecatedTLS) > 0 || f.legacyTLS12Blocked || len(f.weakTLSCiphers) > 0 || f.missingTLS13 || f.hasOtherClassicalTLSDefects
 }
 
 // BuildRemediation produces a platform-, ownership-, and policy-tailored remediation
@@ -68,15 +76,34 @@ func BuildRemediation(ep model.EndpointResult, pol Policy) *model.RemediationPla
 
 	findings := extractFindings(ep, pol)
 
+	var plan *model.RemediationPlan
 	if vendor, ok := detectVendorManaged(ep); ok {
-		return buildVendorManagedPlan(ep, pol, priority, vendor, findings, caNote)
+		plan = buildVendorManagedPlan(ep, pol, priority, vendor, findings, caNote)
+	} else if cloudPlatform, ok := detectCloudManaged(ep); ok {
+		plan = buildCloudManagedPlan(ep, pol, priority, cloudPlatform, findings, caNote)
+	} else {
+		plan = buildSelfManagedPlan(ep, pol, priority, findings, caNote)
 	}
 
-	if cloudPlatform, ok := detectCloudManaged(ep); ok {
-		return buildCloudManagedPlan(ep, pol, priority, cloudPlatform, findings, caNote)
+	if ep.ProbesTruncated && plan != nil {
+		plan.Steps = append([]string{buildTruncationStep(ep)}, plan.Steps...)
 	}
+	return plan
+}
 
-	return buildSelfManagedPlan(ep, pol, priority, findings, caNote)
+func buildTruncationStep(ep model.EndpointResult) string {
+	var details []string
+	if ep.TruncatedStage != "" {
+		details = append(details, fmt.Sprintf("stage: %s", ep.TruncatedStage))
+	}
+	if ep.TruncatedReason != "" {
+		details = append(details, fmt.Sprintf("reason: %s", ep.TruncatedReason))
+	}
+	detailClause := ""
+	if len(details) > 0 {
+		detailClause = fmt.Sprintf(" (%s)", strings.Join(details, ", "))
+	}
+	return fmt.Sprintf("Scan was truncated%s before all probes completed; re-scan this endpoint with higher `--timeout` or `--max-probes-per-host` to confirm PQC KEX support and full protocol/cipher coverage before applying edge/server policy changes.", detailClause)
 }
 
 func priorityFromRisk(ep model.EndpointResult) string {
@@ -132,11 +159,23 @@ func extractFindings(ep model.EndpointResult, pol Policy) endpointFindings {
 		isCompliant:    ep.Grade.Overall == model.GradePass && !ep.ProbesTruncated,
 	}
 
+	f.kexPass = ep.Grade.KEXHNDL.Status == model.GradePass
 	f.kexFail = ep.Grade.KEXHNDL.Status == model.GradeFail
 	f.kexWarn = ep.Grade.KEXHNDL.Status == model.GradeWarn
 
 	if ep.TLS != nil {
 		t := ep.TLS
+		f.caIssuer = strings.TrimSpace(t.CAIssuer)
+		if f.caIssuer == "" && len(t.CertChain) > 1 {
+			if t.CertChain[1].Subject != "" {
+				f.caIssuer = strings.TrimSpace(t.CertChain[1].Subject)
+			} else if t.CertChain[1].Issuer != "" {
+				f.caIssuer = strings.TrimSpace(t.CertChain[1].Issuer)
+			}
+		}
+		if f.caIssuer == "" && len(t.CertChain) > 0 {
+			f.caIssuer = strings.TrimSpace(t.CertChain[0].Issuer)
+		}
 		if t.StartTLSUsed && t.StartTLSSupported != nil && !*t.StartTLSSupported {
 			f.starttlsUnsupported = true
 		}
@@ -178,10 +217,34 @@ func extractFindings(ep model.EndpointResult, pol Policy) endpointFindings {
 				f.weakTLSCiphers = append(f.weakTLSCiphers, c.Name)
 			}
 		}
+		for _, r := range ep.Grade.ClassicalHygiene.Reasons {
+			if strings.Contains(r, "CBC") || strings.Contains(r, "static RSA") || strings.Contains(r, "not in policy allowlist") {
+				f.hasOtherClassicalTLSDefects = true
+			}
+		}
 
 		if len(t.CertChain) > 0 {
 			leaf := t.CertChain[0]
 			f.certIsPQC = leaf.IsPQCSignature && leaf.IsPQCPublicKey
+		}
+		warnCutoff, failCutoff := resolveCutoffs(pol.AuthLifetime)
+		for _, c := range t.CertChain {
+			isNonLeafRootCA := c.Position > 0 && c.IsCA && c.SelfSigned
+			if isNonLeafRootCA {
+				continue
+			}
+			isPurePQC := c.IsPQCSignature && c.IsPQCPublicKey
+			if !isPurePQC && !c.NotAfter.IsZero() {
+				exceedsFail := !failCutoff.IsZero() && !c.NotAfter.UTC().Before(failCutoff)
+				exceedsWarn := !warnCutoff.IsZero() && !c.NotAfter.UTC().Before(warnCutoff)
+				if exceedsFail || exceedsWarn {
+					if c.Position == 0 {
+						f.leafCertExpiryCutoff = true
+					} else {
+						f.intermediateCertExpiryCutoff = true
+					}
+				}
+			}
 		}
 		if t.ChainTrust != nil {
 			if !t.ChainTrust.Trusted || (t.ChainTrust.HostnameMatched != nil && !*t.ChainTrust.HostnameMatched) {
@@ -200,7 +263,13 @@ func extractFindings(ep model.EndpointResult, pol Policy) endpointFindings {
 			case strings.Contains(r, "weak signature"), strings.Contains(r, "minimum"), strings.Contains(r, "recommended"), strings.Contains(r, "not permitted"), strings.Contains(r, "deprecated DSA"):
 				f.certWeakAuth = true
 			case strings.Contains(r, "policy fail cutoff"), strings.Contains(r, "policy warn cutoff"):
-				f.certExpiryCutoff = true
+				if strings.HasPrefix(r, "cert[0] ") {
+					f.leafCertExpiryCutoff = true
+				} else if strings.HasPrefix(r, "cert[") {
+					f.intermediateCertExpiryCutoff = true
+				} else if !f.leafCertExpiryCutoff && !f.intermediateCertExpiryCutoff {
+					f.leafCertExpiryCutoff = true
+				}
 			}
 		}
 	}
@@ -242,7 +311,7 @@ func extractFindings(ep model.EndpointResult, pol Policy) endpointFindings {
 
 func classifyForError(ep model.EndpointResult) (string, string) {
 	if vendor, ok := detectVendorManaged(ep); ok {
-		return vendor.platform, OwnershipVendorManaged
+		return vendorPlatformName(ep, vendor), OwnershipVendorManaged
 	}
 	if cloudPlatform, ok := detectCloudManaged(ep); ok {
 		return cloudPlatform, OwnershipCloudManaged
@@ -489,24 +558,94 @@ func matchesServerToken(srvLower, token string) bool {
 	return false
 }
 
+func vendorPlatformName(ep model.EndpointResult, vendor saasVendor) string {
+	if ep.Target.Protocol == model.ProtocolSSH || ep.SSH != nil {
+		return vendor.vendorName + " (SSH)"
+	}
+	return vendor.platform
+}
+
 func buildVendorManagedPlan(ep model.EndpointResult, pol Policy, priority string, vendor saasVendor, f endpointFindings, caNote string) *model.RemediationPlan {
-	var deprecatedNotes []string
+	platform := vendorPlatformName(ep, vendor)
+	if ep.Target.Protocol == model.ProtocolSSH || ep.SSH != nil {
+		return buildVendorManagedSSHPlan(ep, pol, priority, vendor, platform, f)
+	}
+
+	var defectNotes []string
 	if len(f.deprecatedTLS) > 0 {
-		deprecatedNotes = append(deprecatedNotes, fmt.Sprintf("deprecated protocol(s): %s", strings.Join(f.deprecatedTLS, ", ")))
+		defectNotes = append(defectNotes, fmt.Sprintf("deprecated protocol(s): %s", strings.Join(f.deprecatedTLS, ", ")))
 	}
 	if f.legacyTLS12Blocked {
-		deprecatedNotes = append(deprecatedNotes, "TLS 1.2 (policy requires TLS 1.3 only)")
+		defectNotes = append(defectNotes, "TLS 1.2 (policy requires TLS 1.3 only)")
 	}
 	if len(f.weakTLSCiphers) > 0 {
-		deprecatedNotes = append(deprecatedNotes, fmt.Sprintf("weak cipher(s): %s", strings.Join(f.weakTLSCiphers, ", ")))
+		defectNotes = append(defectNotes, fmt.Sprintf("weak cipher(s): %s", strings.Join(f.weakTLSCiphers, ", ")))
 	}
 	if f.starttlsUnsupported {
-		deprecatedNotes = append(deprecatedNotes, "missing STARTTLS encryption")
+		defectNotes = append(defectNotes, "missing STARTTLS encryption")
+	}
+	if f.certExpired || f.certUntrusted {
+		defectNotes = append(defectNotes, "expired, untrusted, or hostname-mismatched certificate chain")
+	}
+	if f.certWeakAuth {
+		defectNotes = append(defectNotes, "weak leaf certificate key/signature parameters")
+	}
+	if f.leafCertExpiryCutoff {
+		defectNotes = append(defectNotes, fmt.Sprintf("leaf certificate expiring after policy cutoffs (warn: %s, fail: %s)", pol.AuthLifetime.WarnExpiryAfter, pol.AuthLifetime.FailExpiryAfter))
+	}
+	if f.intermediateCertExpiryCutoff {
+		defectNotes = append(defectNotes, fmt.Sprintf("intermediate/CA certificate expiring after policy cutoffs (warn: %s, fail: %s)", pol.AuthLifetime.WarnExpiryAfter, pol.AuthLifetime.FailExpiryAfter))
+	}
+
+	targetName := ep.Target.SNI
+	if targetName == "" {
+		targetName = ep.Target.Host
+	}
+
+	if f.isCompliant {
+		return &model.RemediationPlan{
+			Priority:  priority,
+			Platform:  platform,
+			Ownership: OwnershipVendorManaged,
+			Summary:   fmt.Sprintf("%s endpoint %s currently satisfies policy %q PQC KEX requirements; confirm vendor roadmap for ML-DSA certificate transition.", platform, targetName, pol.Name),
+			Steps: []string{
+				fmt.Sprintf("Verify service ownership, tenant ID, and vendor support contract for %s (%s).", targetName, platform),
+				fmt.Sprintf("Confirm with %s support that PQC key exchange remains active and request an ML-DSA (FIPS 204) PQC certificate roadmap.", vendor.vendorName),
+				fmt.Sprintf("If %s uses a custom domain CNAME behind an organization-controlled CDN/WAF, check whether TLS terminates at your edge or directly on %s.", targetName, vendor.vendorName),
+				"Record the vendor's target SLA/ETA in your PQC migration register and re-scan periodically with pqscout.",
+			},
+			VendorContact: fmt.Sprintf("PQC key exchange is already active on %s; confirm with %s support that PQC KEX remains enabled and request %s's ML-DSA (FIPS 204) PQC certificate roadmap and target deployment date.", targetName, vendor.vendorName, vendor.vendorName),
+			CANote:        caNote,
+		}
+	}
+
+	if f.kexPass {
+		defectClause := "remediating any remaining flagged TLS or certificate findings"
+		ticketDefects := "remaining flagged TLS/certificate findings"
+		if len(defectNotes) > 0 {
+			joined := strings.Join(defectNotes, " and ")
+			defectClause = fmt.Sprintf("disabling/remediating the flagged %s", joined)
+			ticketDefects = joined
+		}
+		return &model.RemediationPlan{
+			Priority:  priority,
+			Platform:  platform,
+			Ownership: OwnershipVendorManaged,
+			Summary:   fmt.Sprintf("%s endpoint %s already has PQC key exchange active under policy %q; escalate to %s support to remediate remaining TLS/auth findings.", platform, targetName, pol.Name, vendor.vendorName),
+			Steps: []string{
+				fmt.Sprintf("Verify service ownership, tenant ID, and vendor support contract for %s (%s).", targetName, platform),
+				fmt.Sprintf("Submit a security/support ticket to %s attaching the pqscout JSON findings, noting that PQC key exchange is already active and requesting remediation of the flagged defects (%s) plus an ML-DSA PQC certificate timeline.", vendor.vendorName, ticketDefects),
+				fmt.Sprintf("If %s uses a custom domain CNAME behind an organization-controlled CDN/WAF, check whether TLS terminates at your edge (remediable in your CDN) or directly on %s.", targetName, vendor.vendorName),
+				"Record the vendor's target SLA/ETA in your PQC migration register and re-scan with pqscout after vendor rollout.",
+			},
+			VendorContact: fmt.Sprintf("PQC key exchange is already active on %s; open a security/support ticket with %s requesting: (1) %s, and (2) %s's ML-DSA (FIPS 204) PQC certificate roadmap and target deployment date.", targetName, vendor.vendorName, defectClause, vendor.vendorName),
+			CANote:        caNote,
+		}
 	}
 
 	deprecatedClause := "disabling any legacy TLS 1.0/1.1 or weak cipher suites if enabled"
-	if len(deprecatedNotes) > 0 {
-		deprecatedClause = fmt.Sprintf("disabling the flagged %s", strings.Join(deprecatedNotes, " and "))
+	if len(defectNotes) > 0 {
+		deprecatedClause = fmt.Sprintf("disabling/remediating the flagged %s", strings.Join(defectNotes, " and "))
 	}
 
 	vendorContact := fmt.Sprintf(
@@ -514,20 +653,10 @@ func buildVendorManagedPlan(ep model.EndpointResult, pol Policy, priority string
 		vendor.vendorName, f.targetTLSGroup, pol.Name, deprecatedClause, vendor.vendorName,
 	)
 
-	targetName := ep.Target.SNI
-	if targetName == "" {
-		targetName = ep.Target.Host
-	}
-
-	var summary string
-	if f.isCompliant {
-		summary = fmt.Sprintf("%s endpoint %s currently satisfies policy %q PQC KEX requirements; confirm vendor roadmap for ML-DSA certificate transition.", vendor.platform, targetName, pol.Name)
-	} else {
-		summary = fmt.Sprintf("Third-party SaaS endpoint (%s) is vendor-managed; escalate to %s support to enable TLS 1.3 with %s and remediate flagged TLS/auth gaps.", vendor.platform, vendor.vendorName, f.targetTLSGroup)
-	}
+	summary := fmt.Sprintf("Third-party SaaS endpoint (%s) is vendor-managed; escalate to %s support to enable TLS 1.3 with %s and remediate flagged TLS/auth gaps.", platform, vendor.vendorName, f.targetTLSGroup)
 
 	steps := []string{
-		fmt.Sprintf("Verify service ownership, tenant ID, and vendor support contract for %s (%s).", targetName, vendor.platform),
+		fmt.Sprintf("Verify service ownership, tenant ID, and vendor support contract for %s (%s).", targetName, platform),
 		fmt.Sprintf("Submit a security/support ticket to %s attaching the pqscout JSON findings and requesting TLS 1.3 + %s support, remediation of flagged defects, and an ML-DSA PQC certificate timeline.", vendor.vendorName, f.targetTLSGroup),
 		fmt.Sprintf("If %s uses a custom domain CNAME behind an organization-controlled CDN/WAF, check whether TLS terminates at your edge (remediable in your CDN) or directly on %s.", targetName, vendor.vendorName),
 		"Record the vendor's target SLA/ETA in your PQC migration register and re-scan with pqscout after vendor rollout (or evaluate PQC-capable alternatives if no roadmap is provided).",
@@ -535,12 +664,96 @@ func buildVendorManagedPlan(ep model.EndpointResult, pol Policy, priority string
 
 	return &model.RemediationPlan{
 		Priority:      priority,
-		Platform:      vendor.platform,
+		Platform:      platform,
 		Ownership:     OwnershipVendorManaged,
 		Summary:       summary,
 		Steps:         steps,
 		VendorContact: vendorContact,
 		CANote:        caNote,
+	}
+}
+
+func buildVendorManagedSSHPlan(ep model.EndpointResult, pol Policy, priority string, vendor saasVendor, platform string, f endpointFindings) *model.RemediationPlan {
+	targetName := ep.Target.Host
+	if targetName == "" {
+		targetName = ep.Target.SNI
+	}
+
+	var sshDefects []string
+	var weakHostAlgs []string
+	if ep.SSH != nil {
+		for _, alg := range ep.SSH.HostKeyAlgorithms {
+			if isWeakSSHSigAlg(alg) {
+				weakHostAlgs = append(weakHostAlgs, alg)
+			}
+		}
+	}
+	if f.sshWeakHostKey {
+		if len(weakHostAlgs) > 0 {
+			sshDefects = append(sshDefects, fmt.Sprintf("legacy/weak SSH host key algorithm(s): %s", strings.Join(weakHostAlgs, ", ")))
+		} else {
+			sshDefects = append(sshDefects, "weak SSH host key algorithm(s)")
+		}
+	}
+	if f.sshWeakKEX {
+		sshDefects = append(sshDefects, "weak classical SSH KEX algorithms")
+	}
+	if f.sshWeakCiphersMACs {
+		sshDefects = append(sshDefects, "weak SSH ciphers or MACs")
+	}
+	if f.sshCertLifetime {
+		sshDefects = append(sshDefects, "unbounded or expired SSH host certificate lifetimes")
+	}
+
+	if f.isCompliant {
+		return &model.RemediationPlan{
+			Priority:  priority,
+			Platform:  platform,
+			Ownership: OwnershipVendorManaged,
+			Summary:   fmt.Sprintf("%s endpoint %s already satisfies policy %q PQC SSH KEX (%s) and classical hygiene requirements; confirm vendor roadmap for standardized PQC SSH host keys.", platform, targetName, pol.Name, f.targetSSHKEX),
+			Steps: []string{
+				fmt.Sprintf("Verify service ownership, organization account, and vendor support contract for %s (%s).", targetName, platform),
+				fmt.Sprintf("Confirm %s retains policy-approved PQC SSH KEX (%s) and strong AEAD ciphers/host keys.", vendor.vendorName, f.targetSSHKEX),
+				"Re-scan periodically with pqscout and track vendor announcements for standardized PQC SSH host key algorithms.",
+			},
+			VendorContact: fmt.Sprintf("PQC SSH key exchange (%s) is already active on %s; confirm with %s support that it remains enabled and inquire about %s's roadmap for standardized PQC SSH host key algorithms.", f.targetSSHKEX, targetName, vendor.vendorName, vendor.vendorName),
+		}
+	}
+
+	if f.kexPass {
+		defectClause := "any remaining flagged SSH host-key or algorithm findings"
+		if len(sshDefects) > 0 {
+			defectClause = strings.Join(sshDefects, "; ")
+		}
+		return &model.RemediationPlan{
+			Priority:  priority,
+			Platform:  platform,
+			Ownership: OwnershipVendorManaged,
+			Summary:   fmt.Sprintf("%s endpoint %s already has PQC SSH key exchange active under policy %q; escalate to %s support to remediate flagged SSH defects (%s).", platform, targetName, pol.Name, vendor.vendorName, defectClause),
+			Steps: []string{
+				fmt.Sprintf("Verify service ownership, organization account, and vendor support contract for %s (%s).", targetName, platform),
+				fmt.Sprintf("Submit a security/support ticket to %s attaching the pqscout JSON findings, noting that PQC SSH key exchange is already active and requesting removal/remediation of the flagged SSH defects (%s).", vendor.vendorName, defectClause),
+				"Record the vendor's target SLA/ETA in your migration register and re-scan with pqscout after vendor rollout.",
+			},
+			VendorContact: fmt.Sprintf("PQC SSH key exchange is already active on %s; open a security/support ticket with %s requesting: (1) removal/remediation of the flagged %s, and (2) %s's roadmap for standardized PQC SSH host key algorithms.", targetName, vendor.vendorName, defectClause, vendor.vendorName),
+		}
+	}
+
+	defectClause := "removing any legacy ssh-rsa host keys or weak SSH ciphers/MACs if enabled"
+	if len(sshDefects) > 0 {
+		defectClause = fmt.Sprintf("remediating the flagged %s", strings.Join(sshDefects, "; "))
+	}
+	return &model.RemediationPlan{
+		Priority:  priority,
+		Platform:  platform,
+		Ownership: OwnershipVendorManaged,
+		Summary:   fmt.Sprintf("Third-party SSH endpoint (%s) is vendor-managed; escalate to %s support to enable PQC SSH KEX (%s) and remediate flagged SSH gaps.", platform, vendor.vendorName, f.targetSSHKEX),
+		Steps: []string{
+			fmt.Sprintf("Verify service ownership, organization account, and vendor support contract for %s (%s).", targetName, platform),
+			fmt.Sprintf("Submit a security/support ticket to %s attaching the pqscout JSON findings and requesting approved PQC SSH KEX (%s) support, %s, and a PQC SSH host key roadmap.", vendor.vendorName, f.targetSSHKEX, defectClause),
+			"Record the vendor's target SLA/ETA in your PQC migration register and re-scan with pqscout after vendor rollout (or evaluate PQC-capable alternatives if no roadmap is provided).",
+		},
+		VendorContact: fmt.Sprintf("Open a security/support ticket with %s requesting: (1) policy-approved PQC SSH key exchange (%s for policy %q), (2) %s, and (3) %s's roadmap for standardized PQC SSH host key algorithms.", vendor.vendorName, f.targetSSHKEX, pol.Name, defectClause, vendor.vendorName),
 	}
 }
 
@@ -662,6 +875,17 @@ func buildCloudflareCDNSteps(pol Policy, f endpointFindings) (string, []string) 
 				"Keep SSL/TLS encryption mode set to Full (Strict) and ensure origin servers also rotate toward PQC-ready TLS stacks.",
 			}
 	}
+	minTLSStep := "In Cloudflare Dashboard -> SSL/TLS -> Edge Certificates, set Minimum TLS Version to TLS 1.2 (or TLS 1.3) to disable deprecated TLS 1.0/1.1 and weak legacy ciphers."
+	if pol.ClassicalHygiene.MinTLSVersion == "TLS 1.3" {
+		minTLSStep = "In Cloudflare Dashboard -> SSL/TLS -> Edge Certificates, set Minimum TLS Version to TLS 1.3 to disable deprecated TLS 1.0/1.1, TLS 1.2 fallback, and weak legacy ciphers."
+	}
+	if f.kexPass {
+		var steps []string
+		if f.hasTLSClassicalDefects() {
+			steps = append(steps, minTLSStep)
+		}
+		return fmt.Sprintf("PQC key exchange is already active on Cloudflare (CDN/WAF); remediate the remaining TLS, certificate, or scan findings under policy %q.", pol.Name), steps
+	}
 	var steps []string
 	if f.kexFail || f.kexWarn || f.missingTLS13 {
 		steps = append(steps, fmt.Sprintf("In Cloudflare Dashboard -> SSL/TLS -> Edge Certificates, enable TLS 1.3 (required for %s).", f.targetTLSGroup))
@@ -673,6 +897,9 @@ func buildCloudflareCDNSteps(pol Policy, f endpointFindings) (string, []string) 
 	if pol.Base == "cnsa2" && f.targetTLSGroup == "SecP384r1MLKEM1024" {
 		steps = append(steps, "Note: Cloudflare edge defaults to X25519MLKEM768; confirm Enterprise custom TLS group support for SecP384r1MLKEM1024 or front with a CNSA 2.0-compliant gateway.")
 	}
+	if f.hasTLSClassicalDefects() {
+		steps = append(steps, minTLSStep)
+	}
 	return fmt.Sprintf("Update Cloudflare (CDN/WAF) Edge Certificate and SSL/TLS settings to enforce TLS 1.3 with %s and remove deprecated TLS versions.", f.targetTLSGroup), steps
 }
 
@@ -682,6 +909,17 @@ func buildCloudflareZeroTrustSteps(platform string, pol Policy, f endpointFindin
 			[]string{
 				fmt.Sprintf("Verify in Cloudflare Zero Trust Dashboard that TLS 1.3 and %s remain active on edge/tunnel connections.", f.targetTLSGroup),
 			}
+	}
+	if f.kexPass {
+		var steps []string
+		if f.hasTLSClassicalDefects() {
+			if pol.ClassicalHygiene.MinTLSVersion == "TLS 1.3" {
+				steps = append(steps, "In Cloudflare Zero Trust Dashboard -> Settings / Network -> TLS & Edge Certificates (and Cloudflare Dashboard -> SSL/TLS -> Edge Certificates), set Minimum TLS Version to TLS 1.3 to disable deprecated TLS 1.0/1.1, TLS 1.2 fallback, and weak legacy ciphers.")
+			} else {
+				steps = append(steps, "In Cloudflare Zero Trust Dashboard -> Settings / Network -> TLS & Edge Certificates (and Cloudflare Dashboard -> SSL/TLS -> Edge Certificates), set Minimum TLS Version to TLS 1.2 (or TLS 1.3) to disable deprecated TLS 1.0/1.1 and weak legacy ciphers.")
+			}
+		}
+		return fmt.Sprintf("PQC key exchange is already active on %s; remediate the remaining TLS, certificate, or scan findings under policy %q.", platform, pol.Name), steps
 	}
 	steps := []string{
 		fmt.Sprintf("In Cloudflare Zero Trust Dashboard -> Settings / Network -> TLS & Edge Certificates, enforce Minimum TLS Version >= %s and enable TLS 1.3.", pol.ClassicalHygiene.MinTLSVersion),
@@ -696,6 +934,17 @@ func buildAWSCloudFrontSteps(pol Policy, f endpointFindings) (string, []string) 
 			[]string{
 				"Keep the CloudFront distribution on TLSv1.3_2025 (or latest TLS 1.3 PQC-capable security policy) and monitor ACM for future ML-DSA certificates.",
 			}
+	}
+	if f.kexPass {
+		var steps []string
+		if f.hasTLSClassicalDefects() {
+			if pol.ClassicalHygiene.MinTLSVersion == "TLS 1.3" {
+				steps = append(steps, "In AWS Console -> CloudFront -> Distributions -> Security policy, select TLSv1.3_2025 to enforce TLS 1.3 only and disable TLS 1.2 fallback, deprecated TLS 1.0/1.1, and weak ciphers.")
+			} else {
+				steps = append(steps, "In AWS Console -> CloudFront -> Distributions -> Security policy, select a modern TLS 1.2+/TLS 1.3 security policy (such as TLSv1.3_2025 or TLSv1.2_2021) to disable deprecated TLS 1.0/1.1 and weak legacy ciphers while retaining PQC KEX.")
+			}
+		}
+		return fmt.Sprintf("PQC key exchange is already active on AWS CloudFront; remediate the remaining TLS, certificate, or scan findings under policy %q.", pol.Name), steps
 	}
 	steps := []string{
 		fmt.Sprintf("In AWS Console -> CloudFront -> Distributions -> Security policy, select a TLS 1.3 policy with hybrid PQC support (e.g., TLSv1.3_2025 or TLSv1.2_2021+ with %s enabled).", f.targetTLSGroup),
@@ -719,6 +968,13 @@ func buildAWSALBSteps(pol Policy, f endpointFindings) (string, []string) {
 	if pol.ClassicalHygiene.MinTLSVersion == "TLS 1.3" {
 		recPolicy = "ELBSecurityPolicy-TLS13-1-3-PQ-2025-05"
 	}
+	if f.kexPass {
+		var steps []string
+		if f.hasTLSClassicalDefects() {
+			steps = append(steps, fmt.Sprintf("In AWS Console -> EC2 -> Load Balancers -> Listener -> Security policy, select %s to disable deprecated TLS 1.0/1.1 and weak ciphers while retaining PQC KEX.", recPolicy))
+		}
+		return fmt.Sprintf("PQC key exchange is already active on AWS ALB/ELB; remediate the remaining TLS, certificate, or scan findings under policy %q.", pol.Name), steps
+	}
 	steps := []string{
 		fmt.Sprintf("In AWS EC2 Console -> Load Balancers -> Listeners (HTTPS:443), update the SSL negotiation policy to a post-quantum policy such as %s to enable %s.", recPolicy, f.targetTLSGroup),
 		"If using Classic Load Balancer (CLB), migrate to an Application Load Balancer (ALB) or Network Load Balancer (NLB) TLS listener with PQC security policy support.",
@@ -730,6 +986,13 @@ func buildAWSAPIGatewaySteps(pol Policy, f endpointFindings) (string, []string) 
 	if f.isCompliant {
 		return fmt.Sprintf("Maintain AWS API Gateway TLS 1.3 + %s configuration under policy %q.", f.targetTLSGroup, pol.Name),
 			[]string{"Keep the API Gateway Custom Domain security policy at TLS_1_3 (or CloudFront-fronted PQC policy)."}
+	}
+	if f.kexPass {
+		var steps []string
+		if f.hasTLSClassicalDefects() {
+			steps = append(steps, "In AWS API Gateway -> Custom domain names -> Endpoint configuration, set Security policy to TLS_1_3 (or update the fronting CloudFront -> Distributions -> Security policy) to disable deprecated TLS versions and weak ciphers while retaining PQC KEX.")
+		}
+		return fmt.Sprintf("PQC key exchange is already active on AWS API Gateway; remediate the remaining TLS, certificate, or scan findings under policy %q.", pol.Name), steps
 	}
 	steps := []string{
 		"In AWS API Gateway -> Custom domain names -> Endpoint configuration, set Security policy to TLS_1_3 (or place an Edge-Optimized / CloudFront distribution with TLSv1.3_2025 in front of the API).",
@@ -743,6 +1006,13 @@ func buildAWSGlobalAccelSteps(pol Policy, f endpointFindings) (string, []string)
 		return fmt.Sprintf("Maintain AWS Global Accelerator endpoint TLS 1.3 + %s posture under policy %q.", f.targetTLSGroup, pol.Name),
 			[]string{"Ensure downstream ALB/NLB/EC2 targets retain TLS 1.3 + PQC KEX configuration."}
 	}
+	if f.kexPass {
+		var steps []string
+		if f.hasTLSClassicalDefects() {
+			steps = append(steps, "Update the backend ALB/NLB listener (EC2 -> Load Balancers -> Listener -> Security policy) or EC2 TLS config behind AWS Global Accelerator to disable deprecated TLS 1.0/1.1 and weak ciphers while retaining PQC KEX.")
+		}
+		return fmt.Sprintf("PQC key exchange is already active behind AWS Global Accelerator; remediate the remaining TLS, certificate, or scan findings under policy %q.", pol.Name), steps
+	}
 	steps := []string{
 		"AWS Global Accelerator passes TLS directly to your configured endpoints (ALB/NLB/EC2); upgrade the backend ALB/NLB listener to a PQC security policy (ELBSecurityPolicy-TLS13-1-2-PQ-2025-05) or upgrade TLS on the target EC2 instances.",
 		fmt.Sprintf("Ensure backend endpoints negotiate TLS 1.3 with %s and disable TLS 1.0/1.1.", f.targetTLSGroup),
@@ -754,6 +1024,13 @@ func buildAWSEC2Steps(platform string, pol Policy, f endpointFindings) (string, 
 	if f.isCompliant {
 		return fmt.Sprintf("Maintain %s TLS 1.3 + %s configuration under policy %q.", platform, f.targetTLSGroup, pol.Name),
 			[]string{"Keep OS TLS libraries (OpenSSL 3.5+) and certificates patched and within policy validity limits."}
+	}
+	if f.kexPass {
+		var steps []string
+		if f.hasTLSClassicalDefects() {
+			steps = append(steps, fmt.Sprintf("In the %s load balancer security policy or host TLS daemon configuration, enforce minimum TLS %s and disable deprecated TLS 1.0/1.1 and weak ciphers while retaining PQC KEX.", platform, pol.ClassicalHygiene.MinTLSVersion))
+		}
+		return fmt.Sprintf("PQC key exchange is already active on %s; remediate the remaining TLS, certificate, or scan findings under policy %q.", platform, pol.Name), steps
 	}
 	steps := []string{
 		fmt.Sprintf("Either place the %s workload behind an AWS ALB or CloudFront distribution with a PQC security policy (%s), OR upgrade the host TLS stack (OpenSSL 3.5+ / Go 1.24+) directly on the instance.", platform, f.targetTLSGroup),
@@ -767,8 +1044,15 @@ func buildGCPSteps(platform string, pol Policy, f endpointFindings) (string, []s
 		return fmt.Sprintf("Maintain %s TLS 1.3 + %s configuration under policy %q.", platform, f.targetTLSGroup, pol.Name),
 			[]string{"Verify GCP SSL policy remains on MODERN/RESTRICTED with TLS 1.2+ or TLS 1.3 and PQC KEX active."}
 	}
+	if f.kexPass {
+		var steps []string
+		if f.hasTLSClassicalDefects() {
+			steps = append(steps, fmt.Sprintf("In Google Cloud Console -> Network Services -> Cloud Load Balancing -> SSL policies (or GKE Gateway TLSPolicy), set the profile to RESTRICTED (or MODERN with Minimum TLS version %s) to disable deprecated TLS 1.0/1.1 and weak CBC/3DES ciphers while retaining PQC KEX.", pol.ClassicalHygiene.MinTLSVersion))
+		}
+		return fmt.Sprintf("PQC key exchange is already active on %s; remediate the remaining TLS, certificate, or scan findings under policy %q.", platform, pol.Name), steps
+	}
 	steps := []string{
-		fmt.Sprintf("In Google Cloud Console -> Network Services -> Load Balancing -> SSL Policies (or GKE Gateway TLSPolicy / Cloud Run custom domain), ensure TLS 1.3 is enabled with Google Frontend PQC KEX (%s).", f.targetTLSGroup),
+		fmt.Sprintf("In Google Cloud Console -> Network Services -> Cloud Load Balancing -> SSL policies (or GKE Gateway TLSPolicy / Cloud Run custom domain), ensure TLS 1.3 is enabled with Google Frontend PQC KEX (%s).", f.targetTLSGroup),
 		fmt.Sprintf("Set SSL Policy profile to RESTRICTED (or MODERN with min TLS version %s) to disable TLS 1.0/1.1 and weak CBC/3DES ciphers.", pol.ClassicalHygiene.MinTLSVersion),
 	}
 	if strings.Contains(platform, "GKE Gateway") {
@@ -782,8 +1066,16 @@ func buildAzureSteps(platform string, pol Policy, f endpointFindings) (string, [
 		return fmt.Sprintf("Maintain %s TLS 1.3 + %s configuration under policy %q.", platform, f.targetTLSGroup, pol.Name),
 			[]string{"Keep Azure TLS 1.3 enabled and monitor Azure Front Door / App Gateway PQC roadmap updates."}
 	}
+	minVer := strings.ReplaceAll(pol.ClassicalHygiene.MinTLSVersion, "TLS ", "1.")
+	if f.kexPass {
+		var steps []string
+		if f.hasTLSClassicalDefects() {
+			steps = append(steps, fmt.Sprintf("In Azure Portal -> Front Door / Application Gateway -> TLS policy (Custom Domains / TLS Settings for %s), set Minimum TLS version to %s to disable deprecated TLS 1.0/1.1 and weak ciphers while retaining PQC KEX.", platform, minVer))
+		}
+		return fmt.Sprintf("PQC key exchange is already active on %s; remediate the remaining TLS, certificate, or scan findings under policy %q.", platform, pol.Name), steps
+	}
 	steps := []string{
-		fmt.Sprintf("In Azure Portal -> %s -> Security / Custom Domains / TLS Settings, set Minimum TLS version to %s and ensure TLS 1.3 is enabled.", platform, strings.ReplaceAll(pol.ClassicalHygiene.MinTLSVersion, "TLS ", "1.")),
+		fmt.Sprintf("In Azure Portal -> %s -> Security / Custom Domains / TLS Settings, set Minimum TLS version to %s and ensure TLS 1.3 is enabled.", platform, minVer),
 		fmt.Sprintf("Verify whether your %s SKU/region supports hybrid PQC KEX (%s); if unavailable on legacy Azure CDN/App Service, migrate edge termination to Azure Front Door Standard/Premium or a PQC-capable proxy.", platform, f.targetTLSGroup),
 	}
 	return fmt.Sprintf("Enforce %s+ and PQC-capable TLS 1.3 (%s) in %s.", pol.ClassicalHygiene.MinTLSVersion, f.targetTLSGroup, platform), steps
@@ -793,6 +1085,13 @@ func buildFastlySteps(pol Policy, f endpointFindings) (string, []string) {
 	if f.isCompliant {
 		return fmt.Sprintf("Maintain Fastly TLS 1.3 + %s configuration under policy %q.", f.targetTLSGroup, pol.Name),
 			[]string{"Keep Fastly TLS 1.3 enabled and deprecated TLS 1.0/1.1 disabled."}
+	}
+	if f.kexPass {
+		var steps []string
+		if f.hasTLSClassicalDefects() {
+			steps = append(steps, "In Fastly Control Panel -> Security -> TLS Management -> Domains, update the TLS configuration to disable TLS 1.0/1.1 and weak ciphers while retaining PQC KEX.")
+		}
+		return fmt.Sprintf("PQC key exchange is already active on Fastly; remediate the remaining TLS, certificate, or scan findings under policy %q.", pol.Name), steps
 	}
 	steps := []string{
 		fmt.Sprintf("In Fastly Control Panel -> Security -> TLS Management -> Domains, select a TLS configuration enabling TLS 1.3 and PQC hybrid key exchange (%s).", f.targetTLSGroup),
@@ -806,6 +1105,13 @@ func buildManagedWAFSteps(platform string, pol Policy, f endpointFindings) (stri
 		return fmt.Sprintf("Maintain %s TLS 1.3 + %s configuration under policy %q.", platform, f.targetTLSGroup, pol.Name),
 			[]string{fmt.Sprintf("Confirm %s edge TLS profile remains at TLS 1.3 with %s enabled.", platform, f.targetTLSGroup)}
 	}
+	if f.kexPass {
+		var steps []string
+		if f.hasTLSClassicalDefects() {
+			steps = append(steps, fmt.Sprintf("In the %s management portal (Property Manager / Cloud WAF TLS settings), set minimum TLS version to %s and disable SSLv3, TLS 1.0, TLS 1.1, and weak CBC/RC4/3DES cipher suites while retaining PQC KEX.", platform, pol.ClassicalHygiene.MinTLSVersion))
+		}
+		return fmt.Sprintf("PQC key exchange is already active on %s; remediate the remaining TLS, certificate, or scan findings under policy %q.", platform, pol.Name), steps
+	}
 	steps := []string{
 		fmt.Sprintf("In the %s management portal (Property Manager / Cloud WAF TLS settings), enable TLS 1.3 and post-quantum hybrid key exchange (%s).", platform, f.targetTLSGroup),
 		fmt.Sprintf("Set minimum TLS version to %s and disable SSLv3, TLS 1.0, TLS 1.1, and weak CBC/RC4/3DES cipher suites.", pol.ClassicalHygiene.MinTLSVersion),
@@ -818,6 +1124,13 @@ func buildGenericCloudSteps(platform string, pol Policy, f endpointFindings) (st
 	if f.isCompliant {
 		return fmt.Sprintf("Maintain %s TLS 1.3 + %s posture under policy %q.", platform, f.targetTLSGroup, pol.Name),
 			[]string{"Keep managed LB/VM TLS libraries patched and within certificate lifetime cutoffs."}
+	}
+	if f.kexPass {
+		var steps []string
+		if f.hasTLSClassicalDefects() {
+			steps = append(steps, fmt.Sprintf("In the %s load balancer or VM TLS settings, set minimum TLS protocol to %s and remove deprecated protocols and weak cipher suites while preserving PQC KEX.", platform, pol.ClassicalHygiene.MinTLSVersion))
+		}
+		return fmt.Sprintf("PQC key exchange is already active on %s; remediate the remaining TLS, certificate, or scan findings under policy %q.", platform, pol.Name), steps
 	}
 	steps := []string{
 		fmt.Sprintf("Update the %s load balancer or VM TLS stack (OpenSSL 3.5+ / Go 1.24+) to enable TLS 1.3 with %s.", platform, f.targetTLSGroup),
@@ -842,8 +1155,19 @@ func appendCommonTLSSteps(steps []string, pol Policy, f endpointFindings) []stri
 	if f.certWeakAuth {
 		steps = append(steps, fmt.Sprintf("Rotate the leaf certificate to meet policy authentication minimums (RSA >= %d bits, ECC >= %d bits, SHA-2+ signature).", pol.AuthLifetime.MinRSABits, pol.AuthLifetime.MinECCBits))
 	}
-	if f.certExpiryCutoff {
+	if f.leafCertExpiryCutoff {
 		steps = append(steps, fmt.Sprintf("Re-issue the certificate with a shorter validity period expiring before policy cutoffs (warn: %s, fail: %s).", pol.AuthLifetime.WarnExpiryAfter, pol.AuthLifetime.FailExpiryAfter))
+	}
+	if f.intermediateCertExpiryCutoff {
+		caLabel := f.caIssuer
+		if caLabel == "" {
+			caLabel = "your issuing CA"
+		}
+		if f.leafCertExpiryCutoff {
+			steps = append(steps, fmt.Sprintf("Additionally, an intermediate/CA certificate in the chain exceeds policy cutoffs (warn: %s, fail: %s); coordinate with your CA (%s) or plan to switch to a CA chain with shorter intermediate lifetimes / PQC-ready intermediates when available.", pol.AuthLifetime.WarnExpiryAfter, pol.AuthLifetime.FailExpiryAfter, caLabel))
+		} else {
+			steps = append(steps, fmt.Sprintf("The long-lived certificate exceeding policy cutoffs (warn: %s, fail: %s) is an intermediate/CA certificate in the chain (not your leaf certificate). Coordinate with your CA (%s) or plan to switch to a CA chain with shorter intermediate lifetimes / PQC-ready intermediates when available.", pol.AuthLifetime.WarnExpiryAfter, pol.AuthLifetime.FailExpiryAfter, caLabel))
+		}
 	}
 	return steps
 }
@@ -891,7 +1215,7 @@ func buildSSHPlan(ep model.EndpointResult, pol Policy, priority string, f endpoi
 	}
 
 	var steps []string
-	if f.kexFail || f.kexWarn {
+	if !f.kexPass && (f.kexFail || f.kexWarn) {
 		if pol.Base == "cnsa2" {
 			steps = append(steps, fmt.Sprintf("Upgrade to a CNSA 2.0-capable OpenSSH / SSH daemon supporting %s (OpenSSH 10.x / vendor PQC build) and set `KexAlgorithms %s` in /etc/ssh/sshd_config.", f.targetSSHKEX, f.targetSSHKEX))
 		} else {
@@ -904,16 +1228,21 @@ func buildSSHPlan(ep model.EndpointResult, pol Policy, priority string, f endpoi
 	if f.sshWeakHostKey || f.sshCertLifetime {
 		steps = append(steps, "Disable `ssh-rsa` and `ssh-dss` host keys (`HostKeyAlgorithms -ssh-rsa,ssh-dss`), rotate to strong `ssh-ed25519` or ECDSA P-384 host keys, and enforce bounded lifetimes on SSH host certificates.")
 	}
-	if len(steps) == 0 {
+	if len(steps) == 0 && !f.kexPass {
 		steps = append(steps, fmt.Sprintf("Verify /etc/ssh/sshd_config advertises %s and strong AEAD ciphers.", f.targetSSHKEX))
 	}
 	steps = append(steps, "Validate syntax (`sshd -t`), reload `sshd` (`systemctl reload sshd`), and re-scan with pqscout.")
+
+	summary := fmt.Sprintf("Upgrade and harden %s in /etc/ssh/sshd_config to enable %s PQC key exchange and remove legacy algorithms.", platform, f.targetSSHKEX)
+	if f.kexPass {
+		summary = fmt.Sprintf("PQC SSH key exchange is already active on %s; harden /etc/ssh/sshd_config to remediate remaining SSH findings.", platform)
+	}
 
 	return &model.RemediationPlan{
 		Priority:  priority,
 		Platform:  platform,
 		Ownership: OwnershipSelfManaged,
-		Summary:   fmt.Sprintf("Upgrade and harden %s in /etc/ssh/sshd_config to enable %s PQC key exchange and remove legacy algorithms.", platform, f.targetSSHKEX),
+		Summary:   summary,
 		Steps:     steps,
 	}
 }
@@ -946,7 +1275,7 @@ func buildIKEPlan(ep model.EndpointResult, pol Policy, priority string, f endpoi
 	if f.ikev1Only || f.ikev1Enabled {
 		steps = append(steps, "Disable legacy IKEv1 (e.g., set `keyexchange=ikev2` in strongSwan `swanctl.conf` / `ipsec.conf` or remove IKEv1 crypto maps) and migrate all peers to IKEv2.")
 	}
-	if f.kexFail || f.kexWarn {
+	if !f.kexPass && (f.kexFail || f.kexWarn) {
 		keProp := "ke1_mlkem768"
 		if f.targetIKEPQC == "ML-KEM-1024" {
 			keProp = "ke1_mlkem1024"
@@ -961,11 +1290,16 @@ func buildIKEPlan(ep model.EndpointResult, pol Policy, priority string, f endpoi
 	}
 	steps = append(steps, "Verify gateway IKE_AUTH certificates out-of-band, reload `swanctl --load-all`, and re-scan UDP/500 & UDP/4500 with pqscout.")
 
+	summary := fmt.Sprintf("Migrate %s to IKEv2 with RFC 9370 %s key exchange and retire legacy IKEv1/weak transforms.", platform, f.targetIKEPQC)
+	if f.kexPass {
+		summary = fmt.Sprintf("RFC 9370 %s PQC key exchange is already active on %s; remediate remaining IKEv1, transform, or scan findings.", f.targetIKEPQC, platform)
+	}
+
 	return &model.RemediationPlan{
 		Priority:  priority,
 		Platform:  platform,
 		Ownership: OwnershipSelfManaged,
-		Summary:   fmt.Sprintf("Migrate %s to IKEv2 with RFC 9370 %s key exchange and retire legacy IKEv1/weak transforms.", platform, f.targetIKEPQC),
+		Summary:   summary,
 		Steps:     steps,
 	}
 }
@@ -981,10 +1315,19 @@ func buildOpenVPNPlan(ep model.EndpointResult, pol Policy, priority string, f en
 			CANote:    caNote,
 		}
 	}
-	steps := []string{
-		"Upgrade OpenVPN to 2.6+ built against OpenSSL 3.5+ (or wolfSSL with ML-KEM support).",
-		fmt.Sprintf("In OpenVPN `server.conf`, enforce `tls-version-min 1.3` and set `tls-groups %s:X25519:prime256v1`.", f.targetTLSGroup),
-		"Enable `tls-crypt-v2` to add pre-shared symmetric authentication/obfuscation to the OpenVPN control channel.",
+	var steps []string
+	summary := fmt.Sprintf("Upgrade OpenVPN to OpenSSL 3.5+ with TLS 1.3 and `tls-groups %s` to eliminate HNDL exposure.", f.targetTLSGroup)
+	if f.kexPass {
+		summary = fmt.Sprintf("PQC key exchange is already active on OpenVPN; remediate remaining TLS, certificate, or scan findings under policy %q.", pol.Name)
+		if f.hasTLSClassicalDefects() {
+			steps = append(steps, "In OpenVPN `server.conf`, enforce `tls-version-min 1.3` and remove weak ciphers while retaining `tls-groups` PQC KEX.")
+		}
+	} else {
+		steps = []string{
+			"Upgrade OpenVPN to 2.6+ built against OpenSSL 3.5+ (or wolfSSL with ML-KEM support).",
+			fmt.Sprintf("In OpenVPN `server.conf`, enforce `tls-version-min 1.3` and set `tls-groups %s:X25519:prime256v1`.", f.targetTLSGroup),
+			"Enable `tls-crypt-v2` to add pre-shared symmetric authentication/obfuscation to the OpenVPN control channel.",
+		}
 	}
 	steps = appendCommonTLSSteps(steps, pol, f)
 	steps = append(steps, "Restart the OpenVPN service and re-scan with pqscout (`openvpn://` or `openvpn-tcp://`).")
@@ -993,7 +1336,7 @@ func buildOpenVPNPlan(ep model.EndpointResult, pol Policy, priority string, f en
 		Priority:  priority,
 		Platform:  "OpenVPN",
 		Ownership: OwnershipSelfManaged,
-		Summary:   fmt.Sprintf("Upgrade OpenVPN to OpenSSL 3.5+ with TLS 1.3 and `tls-groups %s` to eliminate HNDL exposure.", f.targetTLSGroup),
+		Summary:   summary,
 		Steps:     steps,
 		CANote:    caNote,
 	}
@@ -1010,9 +1353,18 @@ func buildDTLSPlan(ep model.EndpointResult, pol Policy, priority string, f endpo
 			CANote:    caNote,
 		}
 	}
-	steps := []string{
-		fmt.Sprintf("Upgrade the DTLS stack (OpenSSL 3.5+ / wolfSSL / GnuTLS) to support DTLS 1.3 with hybrid PQC key exchange (%s).", f.targetTLSGroup),
-		"Disable DTLS 1.0 and weak CBC/RC4/3DES cipher suites; verify UDP MTU/fragmentation limits accommodate ML-KEM key shares (~1.2 KB).",
+	var steps []string
+	summary := fmt.Sprintf("Upgrade DTLS service to DTLS 1.3 with %s and disable legacy DTLS 1.0/weak ciphers.", f.targetTLSGroup)
+	if f.kexPass {
+		summary = fmt.Sprintf("PQC key exchange is already active on DTLS; remediate remaining protocol, cipher, certificate, or scan findings under policy %q.", pol.Name)
+		if f.hasTLSClassicalDefects() {
+			steps = append(steps, "Disable DTLS 1.0 and weak CBC/RC4/3DES cipher suites while keeping DTLS 1.3 PQC KEX active.")
+		}
+	} else {
+		steps = []string{
+			fmt.Sprintf("Upgrade the DTLS stack (OpenSSL 3.5+ / wolfSSL / GnuTLS) to support DTLS 1.3 with hybrid PQC key exchange (%s).", f.targetTLSGroup),
+			"Disable DTLS 1.0 and weak CBC/RC4/3DES cipher suites; verify UDP MTU/fragmentation limits accommodate ML-KEM key shares (~1.2 KB).",
+		}
 	}
 	steps = appendCommonTLSSteps(steps, pol, f)
 	steps = append(steps, "Restart the DTLS service and re-scan with pqscout (`dtls://`).")
@@ -1021,7 +1373,7 @@ func buildDTLSPlan(ep model.EndpointResult, pol Policy, priority string, f endpo
 		Priority:  priority,
 		Platform:  "DTLS",
 		Ownership: OwnershipSelfManaged,
-		Summary:   fmt.Sprintf("Upgrade DTLS service to DTLS 1.3 with %s and disable legacy DTLS 1.0/weak ciphers.", f.targetTLSGroup),
+		Summary:   summary,
 		Steps:     steps,
 		CANote:    caNote,
 	}
@@ -1058,21 +1410,40 @@ func buildSTARTTLSPlan(ep model.EndpointResult, pol Policy, priority string, f e
 		if f.starttlsUnsupported {
 			steps = append(steps, "CRITICAL: Enable STARTTLS immediately so credentials and messages are not sent in plaintext (Postfix `main.cf`: `smtpd_tls_security_level = may` or `encrypt` on submission; Dovecot: `ssl = yes`).")
 		}
-		steps = append(steps, fmt.Sprintf("Upgrade OpenSSL to 3.5+ and configure TLS 1.3 + %s: Postfix (`smtpd_tls_protocols = >=%s`, `tls_eecdh_auto_curves = %s:X25519:prime256v1`) and Dovecot (`ssl_min_protocol = %s`, `ssl_curve_list = %s:X25519:P-256`).",
-			f.targetTLSGroup, strings.ReplaceAll(pol.ClassicalHygiene.MinTLSVersion, "TLS ", "TLSv"), f.targetTLSGroup,
-			strings.ReplaceAll(pol.ClassicalHygiene.MinTLSVersion, "TLS ", "TLSv"), f.targetTLSGroup))
-		steps = append(steps, "For SMTP, also publish MTA-STS and DANE/TLSA records once TLS 1.3 + STARTTLS is verified.")
+		if f.kexPass {
+			if f.hasTLSClassicalDefects() {
+				tlsMinV := strings.ReplaceAll(pol.ClassicalHygiene.MinTLSVersion, "TLS ", "TLSv")
+				steps = append(steps, fmt.Sprintf("Harden mail TLS settings while retaining PQC KEX: Postfix (`smtpd_tls_protocols = >=%s`, `smtpd_tls_mandatory_protocols = >=%s`) and Dovecot (`ssl_min_protocol = %s`) to disable deprecated TLS 1.0/1.1 and weak ciphers.", tlsMinV, tlsMinV, tlsMinV))
+			}
+		} else {
+			steps = append(steps, fmt.Sprintf("Upgrade OpenSSL to 3.5+ and configure TLS 1.3 + %s: Postfix (`smtpd_tls_protocols = >=%s`, `tls_eecdh_auto_curves = %s:X25519:prime256v1`) and Dovecot (`ssl_min_protocol = %s`, `ssl_curve_list = %s:X25519:P-256`).",
+				f.targetTLSGroup, strings.ReplaceAll(pol.ClassicalHygiene.MinTLSVersion, "TLS ", "TLSv"), f.targetTLSGroup,
+				strings.ReplaceAll(pol.ClassicalHygiene.MinTLSVersion, "TLS ", "TLSv"), f.targetTLSGroup))
+			steps = append(steps, "For SMTP, also publish MTA-STS and DANE/TLSA records once TLS 1.3 + STARTTLS is verified.")
+		}
 	case model.ProtocolLDAP:
 		if f.starttlsUnsupported {
 			steps = append(steps, "Enable LDAP STARTTLS or enforce LDAPS (TCP/636) with valid TLS certificates; disable unauthenticated plaintext binds.")
 		}
-		steps = append(steps, fmt.Sprintf("Upgrade OpenLDAP/directory TLS stack to OpenSSL 3.5+, set `olcTLSProtocolMin` to %s, and configure OpenSSL `Groups = %s:X25519:prime256v1`.",
-			pol.ClassicalHygiene.MinTLSVersion, f.targetTLSGroup))
+		if f.kexPass {
+			if f.hasTLSClassicalDefects() {
+				steps = append(steps, fmt.Sprintf("In OpenLDAP/directory TLS config, set `olcTLSProtocolMin` to %s and remove weak ciphers while retaining PQC KEX.", pol.ClassicalHygiene.MinTLSVersion))
+			}
+		} else {
+			steps = append(steps, fmt.Sprintf("Upgrade OpenLDAP/directory TLS stack to OpenSSL 3.5+, set `olcTLSProtocolMin` to %s, and configure OpenSSL `Groups = %s:X25519:prime256v1`.",
+				pol.ClassicalHygiene.MinTLSVersion, f.targetTLSGroup))
+		}
 	case model.ProtocolFTP:
 		if f.starttlsUnsupported {
 			steps = append(steps, "Enable explicit FTPS (`AUTH TLS`) immediately (vsftpd: `ssl_enable=YES`, `force_local_logins_ssl=YES`, `force_local_data_ssl=YES`) or migrate file transfers to SFTP (OpenSSH 9.9+).")
 		}
-		steps = append(steps, fmt.Sprintf("Configure vsftpd/ProFTPD with OpenSSL 3.5+ to enable TLS 1.3 (`ssl_tlsv1_3=YES`), disable SSLv3/TLS 1.0/1.1 (`ssl_tlsv1=NO`), and prefer %s.", f.targetTLSGroup))
+		if f.kexPass {
+			if f.hasTLSClassicalDefects() {
+				steps = append(steps, "In vsftpd/ProFTPD, disable SSLv3/TLS 1.0/1.1 (`ssl_tlsv1=NO`) and weak ciphers while retaining TLS 1.3 PQC KEX.")
+			}
+		} else {
+			steps = append(steps, fmt.Sprintf("Configure vsftpd/ProFTPD with OpenSSL 3.5+ to enable TLS 1.3 (`ssl_tlsv1_3=YES`), disable SSLv3/TLS 1.0/1.1 (`ssl_tlsv1=NO`), and prefer %s.", f.targetTLSGroup))
+		}
 	}
 	steps = appendCommonTLSSteps(steps, pol, f)
 	steps = append(steps, "Reload the service configuration and re-scan with pqscout.")
@@ -1080,6 +1451,8 @@ func buildSTARTTLSPlan(ep model.EndpointResult, pol Policy, priority string, f e
 	summary := fmt.Sprintf("Upgrade %s to OpenSSL 3.5+ with TLS 1.3 + %s and disable legacy TLS versions.", platform, f.targetTLSGroup)
 	if f.starttlsUnsupported {
 		summary = fmt.Sprintf("Enable STARTTLS on %s immediately to stop plaintext exposure, enforcing TLS 1.3 with %s.", platform, f.targetTLSGroup)
+	} else if f.kexPass {
+		summary = fmt.Sprintf("PQC key exchange is already active on %s; remediate remaining TLS, certificate, or scan findings under policy %q.", platform, pol.Name)
 	}
 
 	return &model.RemediationPlan{
@@ -1117,9 +1490,15 @@ func buildQUICPlan(ep model.EndpointResult, pol Policy, priority string, f endpo
 		}
 	}
 
-	steps := []string{
-		fmt.Sprintf("Upgrade your QUIC/HTTP3 server (Nginx 1.25+/OpenSSL 3.5+, Caddy 2.9+/Go 1.24+, Envoy/BoringSSL, or LiteSpeed) to advertise %s in QUIC TLS 1.3 handshakes.", f.targetTLSGroup),
-		"Verify UDP initial packet sizing and anti-amplification limits accommodate hybrid ML-KEM key shares (~1.2 KB) without dropping Initial packets.",
+	var steps []string
+	summary := fmt.Sprintf("Configure %s to negotiate %s over QUIC TLS 1.3 and verify certificate hygiene.", platform, f.targetTLSGroup)
+	if f.kexPass {
+		summary = fmt.Sprintf("PQC key exchange is already active on %s; remediate remaining certificate, hygiene, or scan findings under policy %q.", platform, pol.Name)
+	} else {
+		steps = []string{
+			fmt.Sprintf("Upgrade your QUIC/HTTP3 server (Nginx 1.25+/OpenSSL 3.5+, Caddy 2.9+/Go 1.24+, Envoy/BoringSSL, or LiteSpeed) to advertise %s in QUIC TLS 1.3 handshakes.", f.targetTLSGroup),
+			"Verify UDP initial packet sizing and anti-amplification limits accommodate hybrid ML-KEM key shares (~1.2 KB) without dropping Initial packets.",
+		}
 	}
 	steps = appendCommonTLSSteps(steps, pol, f)
 	steps = append(steps, "Reload the service and re-scan with `pqscout --include-quic` (or `quic://`).")
@@ -1128,7 +1507,7 @@ func buildQUICPlan(ep model.EndpointResult, pol Policy, priority string, f endpo
 		Priority:  priority,
 		Platform:  platform,
 		Ownership: OwnershipSelfManaged,
-		Summary:   fmt.Sprintf("Configure %s to negotiate %s over QUIC TLS 1.3 and verify certificate hygiene.", platform, f.targetTLSGroup),
+		Summary:   summary,
 		Steps:     steps,
 		CANote:    caNote,
 	}
@@ -1139,9 +1518,10 @@ func buildSelfManagedWebTLSPlan(ep model.EndpointResult, pol Policy, priority st
 	minTLS := pol.ClassicalHygiene.MinTLSVersion
 
 	type webRecipe struct {
-		platform string
-		match    func(string) bool
-		steps    func() []string
+		platform     string
+		match        func(string) bool
+		steps        func() []string
+		hygieneSteps func() []string
 	}
 
 	recipes := []webRecipe{
@@ -1159,6 +1539,16 @@ func buildSelfManagedWebTLSPlan(ep model.EndpointResult, pol Policy, priority st
 					"Test and reload Nginx: `nginx -t && systemctl reload nginx`.",
 				}
 			},
+			hygieneSteps: func() []string {
+				protoLine := "ssl_protocols TLSv1.3 TLSv1.2;"
+				if minTLS == "TLS 1.3" {
+					protoLine = "ssl_protocols TLSv1.3;"
+				}
+				return []string{
+					fmt.Sprintf("In your Nginx `server`/`http` block, set `%s` and remove deprecated protocols/weak ciphers while retaining PQC KEX.", protoLine),
+					"Test and reload Nginx: `nginx -t && systemctl reload nginx`.",
+				}
+			},
 		},
 		{
 			platform: "Tomcat / Jetty (Java)",
@@ -1167,6 +1557,11 @@ func buildSelfManagedWebTLSPlan(ep model.EndpointResult, pol Policy, priority st
 				return []string{
 					fmt.Sprintf("Upgrade the JVM to JDK 24+ (JEP 496/497 ML-KEM support) or configure Tomcat Native / APR with OpenSSL 3.5+ (or front the app server with Nginx/Envoy) to enable %s.", f.targetTLSGroup),
 					fmt.Sprintf("In `server.xml` `<SSLHostConfig>` (or Jetty `SslContextFactory`), enforce `%s`+ and disable TLS 1.0/1.1 and weak ciphers.", minTLS),
+				}
+			},
+			hygieneSteps: func() []string {
+				return []string{
+					fmt.Sprintf("In `server.xml` `<SSLHostConfig>` (or Jetty `SslContextFactory`), enforce `%s`+ and disable TLS 1.0/1.1 and weak ciphers while retaining PQC KEX.", minTLS),
 				}
 			},
 		},
@@ -1181,6 +1576,16 @@ func buildSelfManagedWebTLSPlan(ep model.EndpointResult, pol Policy, priority st
 				return []string{
 					"Upgrade Apache httpd (`mod_ssl`) to run against OpenSSL 3.5+.",
 					fmt.Sprintf("In `ssl.conf` / VirtualHost, configure `%s`, `SSLOpenSSLConfCmd Groups %s:X25519:prime256v1`, and `SSLHonorCipherOrder on`.", protoLine, f.targetTLSGroup),
+					"Test and reload Apache: `apachectl configtest && systemctl reload apache2` (or `httpd`).",
+				}
+			},
+			hygieneSteps: func() []string {
+				protoLine := "SSLProtocol -all +TLSv1.3 +TLSv1.2"
+				if minTLS == "TLS 1.3" {
+					protoLine = "SSLProtocol -all +TLSv1.3"
+				}
+				return []string{
+					fmt.Sprintf("In `ssl.conf` / VirtualHost, configure `%s` and remove weak ciphers while retaining PQC KEX.", protoLine),
 					"Test and reload Apache: `apachectl configtest && systemctl reload apache2` (or `httpd`).",
 				}
 			},
@@ -1199,6 +1604,16 @@ func buildSelfManagedWebTLSPlan(ep model.EndpointResult, pol Policy, priority st
 					"Apply the updated Envoy bootstrap/xDS config and drain listeners cleanly.",
 				}
 			},
+			hygieneSteps: func() []string {
+				minVer := "TLSv1_2"
+				if minTLS == "TLS 1.3" {
+					minVer = "TLSv1_3"
+				}
+				return []string{
+					fmt.Sprintf("In `DownstreamTlsContext.common_tls_context.tls_params`, set `tls_minimum_protocol_version: %s` and remove weak ciphers while retaining PQC KEX.", minVer),
+					"Apply the updated Envoy bootstrap/xDS config and drain listeners cleanly.",
+				}
+			},
 		},
 		{
 			platform: "HAProxy",
@@ -1211,6 +1626,16 @@ func buildSelfManagedWebTLSPlan(ep model.EndpointResult, pol Policy, priority st
 				return []string{
 					"Upgrade HAProxy to 3.0+ linked against OpenSSL 3.5+.",
 					fmt.Sprintf("In `/etc/haproxy/haproxy.cfg` `global`, set `ssl-default-bind-options ssl-min-ver %s` and `ssl-default-bind-curves %s:X25519:P-256`.", minVer, f.targetTLSGroup),
+					"Validate and reload HAProxy: `haproxy -c -f /etc/haproxy/haproxy.cfg && systemctl reload haproxy`.",
+				}
+			},
+			hygieneSteps: func() []string {
+				minVer := "TLSv1.2"
+				if minTLS == "TLS 1.3" {
+					minVer = "TLSv1.3"
+				}
+				return []string{
+					fmt.Sprintf("In `/etc/haproxy/haproxy.cfg` `global`, set `ssl-default-bind-options ssl-min-ver %s` and remove weak ciphers while retaining PQC KEX.", minVer),
 					"Validate and reload HAProxy: `haproxy -c -f /etc/haproxy/haproxy.cfg && systemctl reload haproxy`.",
 				}
 			},
@@ -1229,6 +1654,15 @@ func buildSelfManagedWebTLSPlan(ep model.EndpointResult, pol Policy, priority st
 					"Reload Caddy (`caddy reload`) and confirm ACME automated certificate management is active.",
 				}
 			},
+			hygieneSteps: func() []string {
+				protoLine := "protocols tls1.2 tls1.3"
+				if minTLS == "TLS 1.3" {
+					protoLine = "protocols tls1.3"
+				}
+				return []string{
+					fmt.Sprintf("In your Caddyfile `tls` directive, set `%s` and remove weak legacy cipher overrides while retaining PQC KEX, then run `caddy reload`.", protoLine),
+				}
+			},
 		},
 		{
 			platform: "Microsoft-IIS",
@@ -1238,6 +1672,11 @@ func buildSelfManagedWebTLSPlan(ep model.EndpointResult, pol Policy, priority st
 					fmt.Sprintf("Upgrade Windows Server / Schannel to a PQC-capable build (Windows Server 2025+ with SymCrypt ML-KEM updates) or terminate TLS in front of IIS using a PQC-enabled reverse proxy/load balancer supporting %s.", f.targetTLSGroup),
 					"Enable TLS 1.3 in Windows Schannel registry/Group Policy and disable SSL 3.0, TLS 1.0, TLS 1.1, RC4, 3DES, and weak CBC suites (via PowerShell `Disable-TlsCipherSuite` / IIS Crypto).",
 					"Reboot/apply policy and verify the listener with pqscout.",
+				}
+			},
+			hygieneSteps: func() []string {
+				return []string{
+					"Disable SSL 3.0, TLS 1.0, TLS 1.1, RC4, 3DES, and weak CBC suites in Windows Schannel registry/Group Policy (via PowerShell `Disable-TlsCipherSuite` / IIS Crypto) while retaining TLS 1.3 PQC KEX.",
 				}
 			},
 		},
@@ -1250,6 +1689,11 @@ func buildSelfManagedWebTLSPlan(ep model.EndpointResult, pol Policy, priority st
 					"Alternatively, upgrade Python/OpenSSL on the host to OpenSSL 3.5+ and restrict TLS protocols/ciphers to TLS 1.3 AEAD suites.",
 				}
 			},
+			hygieneSteps: func() []string {
+				return []string{
+					fmt.Sprintf("Configure the TLS termination layer/reverse proxy in front of Uvicorn/Gunicorn to enforce minimum %s and disable deprecated protocols and weak ciphers while retaining PQC KEX.", minTLS),
+				}
+			},
 		},
 		{
 			platform: "LiteSpeed",
@@ -1258,6 +1702,11 @@ func buildSelfManagedWebTLSPlan(ep model.EndpointResult, pol Policy, priority st
 				return []string{
 					fmt.Sprintf("Upgrade LiteSpeed / OpenLiteSpeed to a release linked with BoringSSL/OpenSSL 3.5+ supporting %s.", f.targetTLSGroup),
 					fmt.Sprintf("In WebAdmin Console -> Listeners -> SSL, enable TLS 1.3, set minimum protocol to %s, and remove weak ciphers.", minTLS),
+				}
+			},
+			hygieneSteps: func() []string {
+				return []string{
+					fmt.Sprintf("In WebAdmin Console -> Listeners -> SSL, set minimum protocol to %s and remove weak ciphers while retaining PQC KEX.", minTLS),
 				}
 			},
 		},
@@ -1275,14 +1724,23 @@ func buildSelfManagedWebTLSPlan(ep model.EndpointResult, pol Policy, priority st
 					CANote:    caNote,
 				}
 			}
-			steps := rec.steps()
+			var steps []string
+			summary := fmt.Sprintf("Upgrade and configure %s to enable TLS 1.3 with %s and remediate classical hygiene/certificate findings.", rec.platform, f.targetTLSGroup)
+			if f.kexPass {
+				summary = fmt.Sprintf("PQC key exchange is already active on %s; remediate remaining classical hygiene, certificate, or scan findings under policy %q.", rec.platform, pol.Name)
+				if f.hasTLSClassicalDefects() {
+					steps = rec.hygieneSteps()
+				}
+			} else {
+				steps = rec.steps()
+			}
 			steps = appendCommonTLSSteps(steps, pol, f)
 			steps = append(steps, "Re-scan the endpoint with pqscout to verify policy compliance.")
 			return &model.RemediationPlan{
 				Priority:  priority,
 				Platform:  rec.platform,
 				Ownership: OwnershipSelfManaged,
-				Summary:   fmt.Sprintf("Upgrade and configure %s to enable TLS 1.3 with %s and remediate classical hygiene/certificate findings.", rec.platform, f.targetTLSGroup),
+				Summary:   summary,
 				Steps:     steps,
 				CANote:    caNote,
 			}
@@ -1304,10 +1762,22 @@ func buildSelfManagedWebTLSPlan(ep model.EndpointResult, pol Policy, priority st
 		}
 	}
 
-	steps := []string{
-		"Verify whether this endpoint is self-hosted infrastructure or a third-party vendor-managed SaaS service (if vendor-managed, escalate to the vendor with the pqscout JSON output).",
-		fmt.Sprintf("If self-hosted, upgrade the TLS stack (OpenSSL 3.5+, Go 1.24+, or BoringSSL) and configure TLS 1.3 with %s prioritized over classical curves.", f.targetTLSGroup),
-		fmt.Sprintf("Enforce minimum TLS version %s and disable legacy protocols and weak ciphers.", minTLS),
+	var steps []string
+	summary := fmt.Sprintf("Confirm whether this endpoint is self-hosted or vendor-managed, then enable TLS 1.3 with %s and remediate flagged TLS/certificate defects.", f.targetTLSGroup)
+	if f.kexPass {
+		summary = fmt.Sprintf("PQC key exchange is already active; confirm whether this endpoint is self-hosted or vendor-managed and remediate remaining TLS, certificate, or scan findings under policy %q.", pol.Name)
+		steps = []string{
+			"Verify whether this endpoint is self-hosted infrastructure or a third-party vendor-managed SaaS service (if vendor-managed, escalate to the vendor with the pqscout JSON output).",
+		}
+		if f.hasTLSClassicalDefects() {
+			steps = append(steps, fmt.Sprintf("If self-hosted, enforce minimum TLS version %s and disable deprecated protocols and weak ciphers while retaining PQC KEX.", minTLS))
+		}
+	} else {
+		steps = []string{
+			"Verify whether this endpoint is self-hosted infrastructure or a third-party vendor-managed SaaS service (if vendor-managed, escalate to the vendor with the pqscout JSON output).",
+			fmt.Sprintf("If self-hosted, upgrade the TLS stack (OpenSSL 3.5+, Go 1.24+, or BoringSSL) and configure TLS 1.3 with %s prioritized over classical curves.", f.targetTLSGroup),
+			fmt.Sprintf("Enforce minimum TLS version %s and disable legacy protocols and weak ciphers.", minTLS),
+		}
 	}
 	steps = appendCommonTLSSteps(steps, pol, f)
 	steps = append(steps, "Reload the TLS service and re-scan with pqscout.")
@@ -1316,7 +1786,7 @@ func buildSelfManagedWebTLSPlan(ep model.EndpointResult, pol Policy, priority st
 		Priority:  priority,
 		Platform:  "Generic TLS",
 		Ownership: OwnershipSelfManaged,
-		Summary:   fmt.Sprintf("Confirm whether this endpoint is self-hosted or vendor-managed, then enable TLS 1.3 with %s and remediate flagged TLS/certificate defects.", f.targetTLSGroup),
+		Summary:   summary,
 		Steps:     steps,
 		CANote:    caNote,
 	}

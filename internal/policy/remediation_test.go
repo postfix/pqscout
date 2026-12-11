@@ -652,3 +652,357 @@ func TestBuildRemediation_CANotes(t *testing.T) {
 		t.Errorf("expected empty CANote for SSH endpoint, got %q", rem.CANote)
 	}
 }
+
+func TestBuildRemediation_VendorManagedSSH(t *testing.T) {
+	pol := loadTestPolicy(t, "nist")
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+
+	t.Run("kex_pass_with_ssh_rsa_defect", func(t *testing.T) {
+		ep := model.EndpointResult{
+			Target: model.Target{Host: "github.com", Port: 22, Protocol: model.ProtocolSSH},
+			Server: "SSH-2.0-babeld-abcdef",
+			SSH: &model.SSHResult{
+				Banner:            "SSH-2.0-babeld-abcdef",
+				KEXAlgorithms:     []string{"mlkem768x25519-sha256", "curve25519-sha256"},
+				HostKeyAlgorithms: []string{"ssh-ed25519", "ssh-rsa"},
+				CiphersC2S:        []string{"chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com"},
+				MACsC2S:           []string{"hmac-sha2-256-etm@openssh.com"},
+				HostKeys: []model.SSHHostKeyInfo{
+					{Algorithm: "ssh-ed25519", KeyType: "Ed25519"},
+				},
+			},
+		}
+		ep.Grade = Evaluate(ep, pol, now)
+		if ep.Grade.KEXHNDL.Status != model.GradePass {
+			t.Fatalf("expected KEXHNDL pass, got %s (%v)", ep.Grade.KEXHNDL.Status, ep.Grade.KEXHNDL.Reasons)
+		}
+
+		rem := BuildRemediation(ep, pol)
+		if rem.Ownership != OwnershipVendorManaged {
+			t.Errorf("Ownership = %q, want %q", rem.Ownership, OwnershipVendorManaged)
+		}
+		if rem.Platform != "GitHub (SSH)" {
+			t.Errorf("Platform = %q, want %q", rem.Platform, "GitHub (SSH)")
+		}
+		allText := rem.Summary + "\n" + strings.Join(rem.Steps, "\n") + "\n" + rem.VendorContact + "\n" + rem.CANote
+		for _, forbidden := range []string{"TLS 1.3", "X25519MLKEM768", "CNAME", "ML-DSA", "X.509"} {
+			if strings.Contains(allText, forbidden) {
+				t.Errorf("SSH remediation must not contain %q; got:\n%s", forbidden, allText)
+			}
+		}
+		if !strings.Contains(strings.ToLower(rem.Summary), "already") || !strings.Contains(strings.ToLower(rem.Summary), "pqc") {
+			t.Errorf("Summary should acknowledge active PQC SSH KEX: %q", rem.Summary)
+		}
+		if !strings.Contains(rem.VendorContact, "ssh-rsa") {
+			t.Errorf("VendorContact should mention ssh-rsa defect: %q", rem.VendorContact)
+		}
+		if !strings.Contains(strings.ToLower(rem.VendorContact), "already active") {
+			t.Errorf("VendorContact should acknowledge PQC SSH KEX is already active: %q", rem.VendorContact)
+		}
+	})
+
+	t.Run("kex_fail_requests_pqc_ssh_kex", func(t *testing.T) {
+		ep := model.EndpointResult{
+			Target: model.Target{Host: "github.com", Port: 22, Protocol: model.ProtocolSSH},
+			SSH: &model.SSHResult{
+				Banner:            "SSH-2.0-babeld-abcdef",
+				KEXAlgorithms:     []string{"curve25519-sha256"},
+				HostKeyAlgorithms: []string{"ssh-ed25519"},
+				CiphersC2S:        []string{"chacha20-poly1305@openssh.com"},
+				MACsC2S:           []string{"hmac-sha2-256-etm@openssh.com"},
+				HostKeys:          []model.SSHHostKeyInfo{{Algorithm: "ssh-ed25519", KeyType: "Ed25519"}},
+			},
+		}
+		ep.Grade = Evaluate(ep, pol, now)
+		rem := BuildRemediation(ep, pol)
+		if rem.Platform != "GitHub (SSH)" {
+			t.Errorf("Platform = %q, want %q", rem.Platform, "GitHub (SSH)")
+		}
+		allText := rem.Summary + "\n" + strings.Join(rem.Steps, "\n") + "\n" + rem.VendorContact
+		for _, forbidden := range []string{"TLS 1.3", "X25519MLKEM768", "CNAME", "ML-DSA", "X.509"} {
+			if strings.Contains(allText, forbidden) {
+				t.Errorf("SSH remediation must not contain %q; got:\n%s", forbidden, allText)
+			}
+		}
+		if !strings.Contains(rem.VendorContact, "mlkem768x25519-sha256") {
+			t.Errorf("VendorContact should request mlkem768x25519-sha256: %q", rem.VendorContact)
+		}
+	})
+}
+
+func TestBuildRemediation_KEXPassPreservesPlatformPaths(t *testing.T) {
+	pol := loadTestPolicy(t, "nist")
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+
+	makePassKEXWithLegacyTLS := func(cloudProv, server string) model.EndpointResult {
+		ep := model.EndpointResult{
+			Target:        model.Target{Host: "app.example.com", Port: 443, Protocol: model.ProtocolTLS, SNI: "app.example.com"},
+			CloudProvider: cloudProv,
+			Server:        server,
+			TLS: &model.TLSResult{
+				NegotiatedVersion:    "TLS 1.3",
+				NegotiatedGroup:      "X25519MLKEM768",
+				PQCKEXPreferred:      boolPtr(true),
+				AcceptedVersions:     []string{"TLS 1.3", "TLS 1.1", "TLS 1.0"},
+				PQCGroupScanComplete: true,
+				CipherScanComplete:   true,
+				SupportedGroups:      []model.NamedGroupInfo{{Name: "X25519MLKEM768", TLSVersion: "TLS 1.3", IsPQC: true, IsHybrid: true}},
+				CertChain: []model.CertInfo{
+					{Position: 0, PublicKeyAlgorithm: "ECDSA", PublicKeyCurve: "P-256", SignatureAlgorithm: "ECDSA-SHA256", NotAfter: now.Add(90 * 24 * time.Hour)},
+				},
+				ChainTrust: &model.ChainTrustInfo{Trusted: true, HostnameMatched: boolPtr(true)},
+			},
+		}
+		ep.Grade = Evaluate(ep, pol, now)
+		if ep.Grade.KEXHNDL.Status != model.GradePass {
+			t.Fatalf("expected KEXHNDL pass for (%q, %q), got %s", cloudProv, server, ep.Grade.KEXHNDL.Status)
+		}
+		return ep
+	}
+
+	cases := []struct {
+		name      string
+		cloudProv string
+		server    string
+		wantStep  string
+	}{
+		{
+			name:      "cloudflare_cdn",
+			cloudProv: "Cloudflare (CDN/WAF)",
+			wantStep:  "In Cloudflare Dashboard -> SSL/TLS -> Edge Certificates, set Minimum TLS Version to TLS 1.2 (or TLS 1.3) to disable deprecated TLS 1.0/1.1 and weak legacy ciphers.",
+		},
+		{
+			name:      "cloudflare_zero_trust",
+			cloudProv: "Cloudflare (Zero Trust Access)",
+			wantStep:  "Cloudflare Dashboard -> SSL/TLS -> Edge Certificates",
+		},
+		{
+			name:      "aws_cloudfront",
+			cloudProv: "AWS (CloudFront)",
+			wantStep:  "CloudFront -> Distributions -> Security policy",
+		},
+		{
+			name:      "aws_alb",
+			cloudProv: "AWS (ALB/ELB)",
+			wantStep:  "EC2 -> Load Balancers -> Listener -> Security policy",
+		},
+		{
+			name:      "gcp_lb",
+			cloudProv: "GCP (Cloud LB / GKE Gateway)",
+			wantStep:  "Cloud Load Balancing -> SSL policies",
+		},
+		{
+			name:      "azure_front_door",
+			cloudProv: "Azure (Front Door)",
+			wantStep:  "Front Door / Application Gateway -> TLS policy",
+		},
+		{
+			name:     "nginx",
+			server:   "nginx/1.26.0",
+			wantStep: "ssl_protocols TLSv1.3 TLSv1.2;",
+		},
+		{
+			name:     "apache",
+			server:   "Apache/2.4.62",
+			wantStep: "SSLProtocol -all +TLSv1.3 +TLSv1.2",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ep := makePassKEXWithLegacyTLS(tc.cloudProv, tc.server)
+			rem := BuildRemediation(ep, pol)
+			sumLower := strings.ToLower(rem.Summary)
+			if !strings.Contains(sumLower, "already active") {
+				t.Errorf("Summary should acknowledge PQC KEX is already active: %q", rem.Summary)
+			}
+			if strings.Contains(sumLower, "enable tls 1.3 with x25519mlkem768") || strings.Contains(sumLower, "enforce tls 1.3 with x25519mlkem768") {
+				t.Errorf("Summary must not tell operator to enable TLS 1.3 with X25519MLKEM768: %q", rem.Summary)
+			}
+			joinedSteps := strings.Join(rem.Steps, "\n")
+			if !strings.Contains(joinedSteps, tc.wantStep) {
+				t.Errorf("Steps missing %q;\ngot:\n%s", tc.wantStep, joinedSteps)
+			}
+			if strings.Contains(strings.ToLower(joinedSteps), "enable tls 1.3 (required for") || strings.Contains(strings.ToLower(joinedSteps), "upgrade nginx") || strings.Contains(strings.ToLower(joinedSteps), "upgrade apache") {
+				t.Errorf("Steps must not advise enabling/upgrading for PQC KEX when already active:\n%s", joinedSteps)
+			}
+		})
+	}
+}
+
+func TestBuildRemediation_VendorManagedKEXPassWithLegacyTLS(t *testing.T) {
+	pol := loadTestPolicy(t, "nist")
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+
+	ep := model.EndpointResult{
+		Target: model.Target{Host: "mail.acme.com", Port: 443, Protocol: model.ProtocolTLS, SNI: "mail.acme.com"},
+		Server: "gws",
+		TLS: &model.TLSResult{
+			NegotiatedVersion:    "TLS 1.3",
+			NegotiatedGroup:      "X25519MLKEM768",
+			PQCKEXPreferred:      boolPtr(true),
+			AcceptedVersions:     []string{"TLS 1.3", "TLS 1.1"},
+			PQCGroupScanComplete: true,
+			CipherScanComplete:   true,
+			SupportedGroups:      []model.NamedGroupInfo{{Name: "X25519MLKEM768", TLSVersion: "TLS 1.3", IsPQC: true, IsHybrid: true}},
+			CertChain: []model.CertInfo{
+				{Position: 0, PublicKeyAlgorithm: "ECDSA", PublicKeyCurve: "P-256", SignatureAlgorithm: "ECDSA-SHA256", NotAfter: now.Add(90 * 24 * time.Hour)},
+			},
+			ChainTrust: &model.ChainTrustInfo{Trusted: true, HostnameMatched: boolPtr(true)},
+		},
+	}
+	ep.Grade = Evaluate(ep, pol, now)
+	if ep.Grade.KEXHNDL.Status != model.GradePass {
+		t.Fatalf("expected KEXHNDL pass, got %s", ep.Grade.KEXHNDL.Status)
+	}
+
+	rem := BuildRemediation(ep, pol)
+	if rem.Platform != "Google Workspace" || rem.Ownership != OwnershipVendorManaged {
+		t.Errorf("got (%q, %q), want (Google Workspace, vendor-managed)", rem.Platform, rem.Ownership)
+	}
+	if strings.Contains(rem.VendorContact, "X25519MLKEM768") {
+		t.Errorf("VendorContact should NOT ask to enable X25519MLKEM768 when KEXHNDL == pass: %q", rem.VendorContact)
+	}
+	if !strings.Contains(strings.ToLower(rem.VendorContact), "already active") {
+		t.Errorf("VendorContact should acknowledge PQC KEX is already active: %q", rem.VendorContact)
+	}
+	if !strings.Contains(rem.VendorContact, "TLS 1.1") {
+		t.Errorf("VendorContact should mention TLS 1.1 defect: %q", rem.VendorContact)
+	}
+	if strings.Contains(strings.Join(rem.Steps, "\n"), "X25519MLKEM768") {
+		t.Errorf("Steps should not request X25519MLKEM768 when already active: %v", rem.Steps)
+	}
+}
+
+func TestBuildRemediation_IntermediateOnlyCertExpiry(t *testing.T) {
+	pol := loadTestPolicy(t, "nist")
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+
+	t.Run("intermediate_only_exceeds_cutoff", func(t *testing.T) {
+		ep := model.EndpointResult{
+			Target:        model.Target{Host: "app.example.com", Port: 443, Protocol: model.ProtocolTLS, SNI: "app.example.com"},
+			CloudProvider: "Cloudflare (CDN/WAF)",
+			TLS: &model.TLSResult{
+				NegotiatedVersion:    "TLS 1.3",
+				NegotiatedGroup:      "X25519MLKEM768",
+				PQCKEXPreferred:      boolPtr(true),
+				AcceptedVersions:     []string{"TLS 1.3"},
+				PQCGroupScanComplete: true,
+				CipherScanComplete:   true,
+				SupportedGroups:      []model.NamedGroupInfo{{Name: "X25519MLKEM768", TLSVersion: "TLS 1.3", IsPQC: true, IsHybrid: true}},
+				CAIssuer:             "DigiCert",
+				CertChain: []model.CertInfo{
+					{Position: 0, Subject: "CN=app.example.com", Issuer: "CN=DigiCert TLS RSA4096 Root G5", PublicKeyAlgorithm: "ECDSA", PublicKeyCurve: "P-256", SignatureAlgorithm: "ECDSA-SHA256", NotAfter: time.Date(2027, 6, 1, 0, 0, 0, 0, time.UTC)},
+					{Position: 1, Subject: "CN=DigiCert Intermediate CA", IsCA: true, SelfSigned: false, PublicKeyAlgorithm: "RSA", PublicKeyBits: 4096, SignatureAlgorithm: "SHA256-RSA", NotAfter: time.Date(2036, 1, 1, 0, 0, 0, 0, time.UTC)},
+				},
+				ChainTrust: &model.ChainTrustInfo{Trusted: true, HostnameMatched: boolPtr(true)},
+			},
+		}
+		ep.Grade = Evaluate(ep, pol, now)
+		rem := BuildRemediation(ep, pol)
+		joined := strings.Join(rem.Steps, "\n")
+		if strings.Contains(joined, "Re-issue the certificate with a shorter validity period") {
+			t.Errorf("intermediate-only expiry must NOT advise re-issuing leaf certificate:\n%s", joined)
+		}
+		if !strings.Contains(joined, "intermediate/CA certificate") || !strings.Contains(joined, "DigiCert") {
+			t.Errorf("expected intermediate/CA chain guidance mentioning DigiCert:\n%s", joined)
+		}
+	})
+
+	t.Run("leaf_exceeds_cutoff_keeps_reissue_step", func(t *testing.T) {
+		ep := model.EndpointResult{
+			Target: model.Target{Host: "app.example.com", Port: 443, Protocol: model.ProtocolTLS, SNI: "app.example.com"},
+			Server: "nginx/1.26.0",
+			TLS: &model.TLSResult{
+				NegotiatedVersion:    "TLS 1.3",
+				NegotiatedGroup:      "X25519MLKEM768",
+				PQCKEXPreferred:      boolPtr(true),
+				AcceptedVersions:     []string{"TLS 1.3"},
+				PQCGroupScanComplete: true,
+				CipherScanComplete:   true,
+				SupportedGroups:      []model.NamedGroupInfo{{Name: "X25519MLKEM768", TLSVersion: "TLS 1.3", IsPQC: true, IsHybrid: true}},
+				CAIssuer:             "DigiCert",
+				CertChain: []model.CertInfo{
+					{Position: 0, Subject: "CN=app.example.com", PublicKeyAlgorithm: "RSA", PublicKeyBits: 2048, SignatureAlgorithm: "SHA256-RSA", NotAfter: time.Date(2032, 1, 1, 0, 0, 0, 0, time.UTC)},
+				},
+				ChainTrust: &model.ChainTrustInfo{Trusted: true, HostnameMatched: boolPtr(true)},
+			},
+		}
+		ep.Grade = Evaluate(ep, pol, now)
+		rem := BuildRemediation(ep, pol)
+		joined := strings.Join(rem.Steps, "\n")
+		if !strings.Contains(joined, "Re-issue the certificate with a shorter validity period") {
+			t.Errorf("leaf expiry must keep leaf re-issuance step:\n%s", joined)
+		}
+	})
+}
+
+func TestBuildRemediation_TruncatedScanGuidance(t *testing.T) {
+	pol := loadTestPolicy(t, "nist")
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+
+	t.Run("kex_unknown_truncated", func(t *testing.T) {
+		ep := model.EndpointResult{
+			Target:          model.Target{Host: "app.example.com", Port: 443, Protocol: model.ProtocolTLS, SNI: "app.example.com"},
+			CloudProvider:   "Cloudflare (CDN/WAF)",
+			ProbesTruncated: true,
+			TruncatedStage:  "tls_groups",
+			TruncatedReason: "probe_budget",
+			TLS: &model.TLSResult{
+				NegotiatedVersion:    "TLS 1.3",
+				AcceptedVersions:     []string{"TLS 1.3"},
+				PQCGroupScanComplete: false,
+				CipherScanComplete:   true,
+				CertChain: []model.CertInfo{
+					{Position: 0, PublicKeyAlgorithm: "ECDSA", PublicKeyCurve: "P-256", SignatureAlgorithm: "ECDSA-SHA256", NotAfter: now.Add(90 * 24 * time.Hour)},
+				},
+				ChainTrust: &model.ChainTrustInfo{Trusted: true, HostnameMatched: boolPtr(true)},
+			},
+		}
+		ep.Grade = Evaluate(ep, pol, now)
+		rem := BuildRemediation(ep, pol)
+		if len(rem.Steps) == 0 {
+			t.Fatalf("expected non-empty steps")
+		}
+		first := rem.Steps[0]
+		for _, want := range []string{"truncated", "tls_groups", "probe_budget", "--timeout", "--max-probes-per-host"} {
+			if !strings.Contains(first, want) {
+				t.Errorf("first step missing %q: %q", want, first)
+			}
+		}
+	})
+
+	t.Run("kex_pass_truncated", func(t *testing.T) {
+		ep := model.EndpointResult{
+			Target:          model.Target{Host: "app.example.com", Port: 443, Protocol: model.ProtocolTLS, SNI: "app.example.com"},
+			Server:          "nginx/1.26.0",
+			ProbesTruncated: true,
+			TruncatedStage:  "tls_ciphers",
+			TruncatedReason: "target_timeout",
+			TLS: &model.TLSResult{
+				NegotiatedVersion:    "TLS 1.3",
+				NegotiatedGroup:      "X25519MLKEM768",
+				PQCKEXPreferred:      boolPtr(true),
+				AcceptedVersions:     []string{"TLS 1.3"},
+				PQCGroupScanComplete: true,
+				CipherScanComplete:   false,
+				SupportedGroups:      []model.NamedGroupInfo{{Name: "X25519MLKEM768", TLSVersion: "TLS 1.3", IsPQC: true, IsHybrid: true}},
+				CertChain: []model.CertInfo{
+					{Position: 0, PublicKeyAlgorithm: "ECDSA", PublicKeyCurve: "P-256", SignatureAlgorithm: "ECDSA-SHA256", NotAfter: now.Add(90 * 24 * time.Hour)},
+				},
+				ChainTrust: &model.ChainTrustInfo{Trusted: true, HostnameMatched: boolPtr(true)},
+			},
+		}
+		ep.Grade = Evaluate(ep, pol, now)
+		rem := BuildRemediation(ep, pol)
+		if !strings.Contains(strings.ToLower(rem.Summary), "already active") {
+			t.Errorf("Summary should acknowledge active PQC KEX: %q", rem.Summary)
+		}
+		first := rem.Steps[0]
+		for _, want := range []string{"truncated", "tls_ciphers", "target_timeout", "--timeout", "--max-probes-per-host"} {
+			if !strings.Contains(first, want) {
+				t.Errorf("first step missing %q: %q", want, first)
+			}
+		}
+	})
+}
