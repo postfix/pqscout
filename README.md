@@ -19,8 +19,9 @@
   - **TCP STARTTLS** (`smtp`, `imap`, `pop3`, `ldap`, `ftp`): Native protocol upgrades followed by full TLS/PQC/X.509 inspection.
   - **SSH** (`ssh://`): Unauthenticated `KEXINIT` and host-key / OpenSSH host-certificate inspection (`mlkem768x25519-sha256`, `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`, `sntrup761x25519-sha512`, RSA/ECDSA/Ed25519/PQC host keys, certificate lifetimes).
   - **IPsec VPN Gateways** (`ike://` UDP/500 & `ike-natt://` UDP/4500): Unauthenticated IKEv2 `IKE_SA_INIT` probing (with transparent RFC 7296 `COOKIE` and `INVALID_KE_PAYLOAD` retries), RFC 9370 `ADDKE1` / pure **ML-KEM-1024 / 768 / 512** detection, RFC 8784 `USE_PPK` detection, classical cipher/DH/PRF/integrity checks, and legacy **IKEv1** detection.
+- **Per-Platform Remediation Action Plans & Vendor Escalation**: Automatically generates prioritized (`P0-Critical` → `P3-Low`), step-by-step remediation instructions tailored to each platform (**Cloudflare**, **AWS CloudFront/ALB/API GW**, **GCP Cloud LB / GKE Gateway**, **Azure**, **Fastly/Akamai**, **Nginx**, **Apache**, **Tomcat/Jetty**, **Envoy**, **HAProxy**, **Caddy**, **IIS**, **OpenSSH**, **SMTP/IMAP/POP3/LDAP/FTP**, **IPsec IKEv2**, **OpenVPN**, **DTLS**), explicit **Contact Vendor** escalation advice for third-party SaaS endpoints (`GitHub`, `Salesforce`, `Zendesk`, `Okta`, `Google Workspace`, `Microsoft 365`, etc.), and **CA PQC readiness notes** per Certificate Authority.
 - **CA Issuer, Cloud/CDN/Gateway & Server Attribution**: Automatically extracts normalized Certificate Authority names (`DigiCert`, `Let's Encrypt`, `Google Trust Services`, `Sectigo`, `Amazon Trust Services`, internal CAs) so teams can verify CA PQC-issuance readiness; attributes IPs/CNAMEs/headers to **Cloudflare (CDN/WAF & Zero Trust Access/Tunnel/Gateway)**, **AWS (CloudFront / ALB / API Gateway / EC2)**, **GCP (Cloud LB / GKE Gateway / Cloud Run / GFE)**, **Azure**, **Fastly**, and **Akamai**; and identifies web/SSH server banners (`nginx`, `Apache`, `envoy`, `cloudflare`, `OpenSSH`, etc.).
-- **Executive HTML, Markdown, Table & JSON Reports**: Generates a self-contained single-page **HTML executive dashboard** (`--html-out` / `--format html`) with offline SVG charts (Risk donut, PQC compliance bars, CA Issuers, Cloud/CDN Providers, Servers) and an interactive searchable, filterable, sortable grid with CSV export; concise `table`/`markdown` views; and complete `json` output (`schema_version: "1.0"`).
+- **Executive HTML, Markdown, Table & JSON Reports**: Generates a self-contained single-page **HTML executive dashboard** (`--html-out` / `--format html`) with offline SVG charts (Risk donut, PQC compliance bars, CA Issuers, Cloud/CDN Providers, Servers), grouped **Remediation Action Plan** cards, and an interactive searchable, filterable, sortable grid with CSV export; concise `table`/`markdown` views; and complete `json` output (`schema_version: "1.0"`).
 - **Native Domain Perimeter Discovery (`--domain`)**: Built-in pure-Go perimeter pipeline (uses `subfinder`/`dnsx` when installed with built-in CT + direct UDP DNS fallbacks, followed by a rate-limited TCP connect port scanner strictly on PQC ports — no `nmap -sV` network flooding and zero Python dependency).
 - **Safe at perimeter scale (thousands of hosts)**: Deduplicated DNS pre-resolution with direct UDP resolver bypass (never hangs `systemd-resolved`), IP-lane fairness (`<= 1` active target per IP), per-IP pacing, per-target probe budgets, and 3-strike dial circuit breakers.
 - **Zero external runtime dependencies**: Static `CGO_ENABLED=0` single binary — no Python, `openssl`, `nmap`, `sslyze`, or `ike-scan` required.
@@ -57,12 +58,7 @@ Expand-Archive pqscout_v0.3.0_windows_amd64.zip -DestinationPath .\pqscout
 go install github.com/postfix/pqscout/cmd/pqscout@latest
 ```
 
-### Build from Source
-```bash
-git clone https://github.com/postfix/pqscout.git
-cd pqscout
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=dev" -o bin/pqscout ./cmd/pqscout
-```
+For building from source, running the test suite, cross-compiling, or cutting a release, see [BUILD.md](./BUILD.md).
 
 ---
 
@@ -93,7 +89,7 @@ pqscout --targets internal.txt --ca-bundle corp-ca.pem --policy bsi-anssi --fail
 ```
 
 ### Executive HTML Dashboard (`--html-out` / `--format html`)
-Generate a single self-contained offline HTML5 report with executive KPI cards, interactive SVG charts (Risk Distribution donut, PQC Compliance Dimensions, clickable CA Issuers / Cloud & CDN Providers / Servers bar charts), live search, multi-column filtering/sorting, expandable endpoint details, and CSV export:
+Generate a single self-contained offline HTML5 report with executive KPI cards, interactive SVG charts (Risk Distribution donut, PQC Compliance Dimensions, clickable CA Issuers / Cloud & CDN Providers / Servers bar charts), prioritized **Remediation Action Plan** cards (with **Contact Vendor** escalation callouts for third-party SaaS and **CA PQC Readiness** notes), live search, multi-column filtering/sorting, expandable endpoint details, and CSV export:
 
 ![pqscout Executive HTML Report](./docs/images/html-report.png)
 
@@ -340,26 +336,7 @@ classical_hygiene:
 
 ## Architecture & Development
 
-Pipeline: `Discover (discover + portscan) / Load (targets) -> Scan (scanner + tlsprobe/quicprobe/dtlsprobe/openvpnprobe/starttls/certinspect/sshprobe/ikeprobe) -> Enrich (cloudip) -> Evaluate (policy) -> Render (report: table/markdown/json/html)`.
+Pipeline: `Discover (discover + portscan) / Load (targets) -> Scan (scanner + tlsprobe/quicprobe/dtlsprobe/openvpnprobe/starttls/certinspect/sshprobe/ikeprobe) -> Enrich (cloudip) -> Evaluate & Remediate (policy) -> Render (report: table/markdown/json/html)`.
 
+- Build, test, cross-compile & release guide: [BUILD.md](./BUILD.md)
 - Detailed design specification: [docs/designs/pqc-perimeter-assessment.md](./docs/designs/pqc-perimeter-assessment.md)
-
-### Local Verification
-```bash
-# Static binary build
-CGO_ENABLED=0 go build -o bin/pqscout ./cmd/pqscout
-
-# Static analysis
-go vet ./...
-
-# Full test suite (in-process loopback TLS, STARTTLS, SSH, and UDP IKEv2/IKEv1 servers)
-go test -count=1 -race -cover ./...
-```
-
-### Creating a Release
-Pushing a semantic version tag (e.g., `v0.3.0`) triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml), which runs `go vet` + `go test -race`, cross-compiles static `CGO_ENABLED=0` binaries for Linux, macOS, and Windows (`amd64` + `arm64`), generates `SHA256SUMS.txt`, and publishes a GitHub Release automatically:
-
-```bash
-git tag -a v0.3.0 -m "Release v0.3.0"
-git push origin v0.3.0
-```
