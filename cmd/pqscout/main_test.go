@@ -1167,6 +1167,59 @@ func TestBuildReport_CAIssuerAndCloudProviderAggregation(t *testing.T) {
 	}
 }
 
+func TestBuildReportPopulatesRemediation(t *testing.T) {
+	pol, err := policy.Load("nist", "")
+	if err != nil {
+		t.Fatalf("policy.Load: %v", err)
+	}
+	now := time.Now().UTC()
+	endpoints := []model.EndpointResult{
+		{
+			Target:        model.Target{Host: "cf.example.com", Port: 443, Protocol: model.ProtocolTLS, SNI: "cf.example.com", Source: "cli"},
+			CloudProvider: "Cloudflare (CDN/WAF)",
+			TLS: &model.TLSResult{
+				PQCGroupScanComplete: true,
+				CipherScanComplete:   true,
+				CertChain:            []model.CertInfo{{Issuer: "CN=R11,O=Let's Encrypt,C=US", NotAfter: now.Add(90 * 24 * time.Hour)}},
+			},
+		},
+		{
+			Target: model.Target{Host: "acme.zendesk.com", Port: 443, Protocol: model.ProtocolTLS, SNI: "acme.zendesk.com", Source: "cli"},
+			TLS: &model.TLSResult{
+				PQCGroupScanComplete: true,
+				CipherScanComplete:   true,
+				CertChain:            []model.CertInfo{{Issuer: "CN=DigiCert,O=DigiCert Inc,C=US", NotAfter: now.Add(90 * 24 * time.Hour)}},
+			},
+		},
+		{
+			Target: model.Target{Host: "ssh.example.com", Port: 22, Protocol: model.ProtocolSSH, Source: "cli"},
+			SSH:    &model.SSHResult{Banner: "SSH-2.0-OpenSSH_9.6", KEXAlgorithms: []string{"curve25519-sha256"}},
+		},
+	}
+
+	rep := buildReport(now, 0, len(endpoints), pol, endpoints)
+	for i, ep := range rep.Endpoints {
+		if ep.Remediation == nil {
+			t.Fatalf("endpoints[%d].Remediation is nil", i)
+		}
+		if ep.Remediation.Platform == "" || ep.Remediation.Ownership == "" || ep.Remediation.Priority == "" || len(ep.Remediation.Steps) == 0 {
+			t.Errorf("endpoints[%d].Remediation incomplete: %+v", i, ep.Remediation)
+		}
+	}
+	if rep.Endpoints[0].Remediation.Platform != "Cloudflare (CDN/WAF)" || rep.Endpoints[0].Remediation.Ownership != "cloud-managed" {
+		t.Errorf("ep[0] remediation = %+v", rep.Endpoints[0].Remediation)
+	}
+	if !strings.Contains(rep.Endpoints[0].Remediation.CANote, "Let's Encrypt") {
+		t.Errorf("ep[0] CANote = %q, want Let's Encrypt", rep.Endpoints[0].Remediation.CANote)
+	}
+	if rep.Endpoints[1].Remediation.Ownership != "vendor-managed" || rep.Endpoints[1].Remediation.VendorContact == "" {
+		t.Errorf("ep[1] remediation = %+v", rep.Endpoints[1].Remediation)
+	}
+	if rep.Endpoints[2].Remediation.Platform != "OpenSSH" || rep.Endpoints[2].Remediation.Ownership != "self-managed" {
+		t.Errorf("ep[2] remediation = %+v", rep.Endpoints[2].Remediation)
+	}
+}
+
 func TestE2EDomainDiscoveryMergeAndCloudDetection(t *testing.T) {
 	now := time.Now().UTC()
 	pki := generateTestPKI(t, "edge.cloudfront.net", now.Add(-time.Hour), now.Add(365*24*time.Hour))

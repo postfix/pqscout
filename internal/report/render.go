@@ -222,8 +222,164 @@ func WriteMarkdown(w io.Writer, report model.ScanReport) error {
 		)
 	}
 
+	if groups := groupRemediations(report.Endpoints); len(groups) > 0 {
+		b.WriteString("\n## Remediation Action Plan\n")
+		for _, g := range groups {
+			epLabel := "endpoints"
+			if g.Count == 1 {
+				epLabel = "endpoint"
+			}
+			fmt.Fprintf(&b, "\n### [%s] %s (%s — %d %s)\n\n",
+				sanitizeCell(g.Priority, false),
+				sanitizeCell(g.Platform, false),
+				formatOwnershipLabel(g.Ownership),
+				g.Count,
+				epLabel,
+			)
+			if g.Summary != "" {
+				fmt.Fprintf(&b, "**Summary:** %s\n\n", sanitizeCell(g.Summary, false))
+			}
+			if len(g.Steps) > 0 {
+				b.WriteString("**Checklist:**\n")
+				for i, step := range g.Steps {
+					fmt.Fprintf(&b, "%d. [ ] %s\n", i+1, sanitizeCell(step, false))
+				}
+				b.WriteString("\n")
+			}
+			for _, vc := range g.VendorContacts {
+				fmt.Fprintf(&b, "> **Contact Vendor:** %s\n\n", sanitizeCell(vc, false))
+			}
+			if len(g.CANotes) > 0 {
+				b.WriteString("**CA PQC Readiness Notes:**\n")
+				for _, note := range g.CANotes {
+					fmt.Fprintf(&b, "- %s\n", sanitizeCell(note, false))
+				}
+			}
+		}
+	}
+
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+type remediationGroupKey struct {
+	Platform  string
+	Ownership string
+	Priority  string
+}
+
+type remediationGroup struct {
+	Platform       string
+	Ownership      string
+	Priority       string
+	Count          int
+	Summary        string
+	Steps          []string
+	VendorContacts []string
+	CANotes        []string
+}
+
+func groupRemediations(endpoints []model.EndpointResult) []remediationGroup {
+	byKey := make(map[remediationGroupKey]*remediationGroup)
+	var order []remediationGroupKey
+
+	appendUnique := func(dst []string, val string) []string {
+		val = strings.TrimSpace(val)
+		if val == "" {
+			return dst
+		}
+		for _, existing := range dst {
+			if existing == val {
+				return dst
+			}
+		}
+		return append(dst, val)
+	}
+
+	for _, ep := range endpoints {
+		if ep.Remediation == nil {
+			continue
+		}
+		r := ep.Remediation
+		key := remediationGroupKey{
+			Platform:  r.Platform,
+			Ownership: r.Ownership,
+			Priority:  r.Priority,
+		}
+		g, ok := byKey[key]
+		if !ok {
+			g = &remediationGroup{
+				Platform:  r.Platform,
+				Ownership: r.Ownership,
+				Priority:  r.Priority,
+				Summary:   strings.TrimSpace(r.Summary),
+			}
+			byKey[key] = g
+			order = append(order, key)
+		}
+		g.Count++
+		if g.Summary == "" && strings.TrimSpace(r.Summary) != "" {
+			g.Summary = strings.TrimSpace(r.Summary)
+		}
+		for _, step := range r.Steps {
+			g.Steps = appendUnique(g.Steps, step)
+		}
+		g.VendorContacts = appendUnique(g.VendorContacts, r.VendorContact)
+		g.CANotes = appendUnique(g.CANotes, r.CANote)
+	}
+
+	if len(order) == 0 {
+		return nil
+	}
+
+	out := make([]remediationGroup, 0, len(order))
+	for _, k := range order {
+		out = append(out, *byKey[k])
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ri, rj := priorityRank(out[i].Priority), priorityRank(out[j].Priority)
+		if ri != rj {
+			return ri < rj
+		}
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		if out[i].Platform != out[j].Platform {
+			return out[i].Platform < out[j].Platform
+		}
+		return out[i].Ownership < out[j].Ownership
+	})
+	return out
+}
+
+func priorityRank(priority string) int {
+	switch priority {
+	case "P0-Critical":
+		return 0
+	case "P1-High":
+		return 1
+	case "P2-Medium":
+		return 2
+	case "P3-Low":
+		return 3
+	case "Info":
+		return 4
+	default:
+		return 5
+	}
+}
+
+func formatOwnershipLabel(ownership string) string {
+	switch ownership {
+	case "self-managed":
+		return "Self-Managed"
+	case "cloud-managed":
+		return "Cloud-Managed"
+	case "vendor-managed":
+		return "Vendor-Managed"
+	default:
+		return ownership
+	}
 }
 
 func normalizeSummary(s model.Summary) model.Summary {

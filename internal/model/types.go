@@ -167,22 +167,33 @@ type ScanReport struct {
 }
 
 type EndpointResult struct {
-	Target          Target         `json:"target"`
-	ResolvedIP      string         `json:"resolved_ip,omitempty"`
-	CloudProvider   string         `json:"cloud_provider,omitempty"`
-	Server          string         `json:"server,omitempty"`
-	ScannedAt       time.Time      `json:"scanned_at"`
-	DurationMS      int64          `json:"duration_ms"`
-	ProbesSent      int            `json:"probes_sent"`
-	ProbesTruncated bool           `json:"probes_truncated,omitempty"`
-	TruncatedStage  string         `json:"truncated_stage,omitempty"`  // "tls_groups" | "tls_ciphers" | "ssh_hostkeys"
-	TruncatedReason string         `json:"truncated_reason,omitempty"` // "probe_budget" | "rate_limited" | "circuit_open" | "target_timeout"
-	Warnings        []string       `json:"warnings,omitempty"`         // single consolidated warning slice
-	Error           *EndpointError `json:"error,omitempty"`
-	TLS             *TLSResult     `json:"tls,omitempty"`
-	SSH             *SSHResult     `json:"ssh,omitempty"`
-	IKE             *IKEResult     `json:"ike,omitempty"`
-	Grade           GradeVerdict   `json:"grade"`
+	Target          Target           `json:"target"`
+	ResolvedIP      string           `json:"resolved_ip,omitempty"`
+	CloudProvider   string           `json:"cloud_provider,omitempty"`
+	Server          string           `json:"server,omitempty"`
+	ScannedAt       time.Time        `json:"scanned_at"`
+	DurationMS      int64            `json:"duration_ms"`
+	ProbesSent      int              `json:"probes_sent"`
+	ProbesTruncated bool             `json:"probes_truncated,omitempty"`
+	TruncatedStage  string           `json:"truncated_stage,omitempty"`  // "tls_groups" | "tls_ciphers" | "ssh_hostkeys"
+	TruncatedReason string           `json:"truncated_reason,omitempty"` // "probe_budget" | "rate_limited" | "circuit_open" | "target_timeout"
+	Warnings        []string         `json:"warnings,omitempty"`         // single consolidated warning slice
+	Error           *EndpointError   `json:"error,omitempty"`
+	TLS             *TLSResult       `json:"tls,omitempty"`
+	SSH             *SSHResult       `json:"ssh,omitempty"`
+	IKE             *IKEResult       `json:"ike,omitempty"`
+	Grade           GradeVerdict     `json:"grade"`
+	Remediation     *RemediationPlan `json:"remediation,omitempty"`
+}
+
+type RemediationPlan struct {
+	Priority      string   `json:"priority"`                 // "P0-Critical" | "P1-High" | "P2-Medium" | "P3-Low" | "Info"
+	Platform      string   `json:"platform"`                 // e.g. "Cloudflare (CDN/WAF)", "AWS (CloudFront)", "GCP (Cloud LB / GKE Gateway)", "Nginx", "OpenSSH", "GitHub Pages / SaaS", etc.
+	Ownership     string   `json:"ownership"`                // "self-managed" | "cloud-managed" | "vendor-managed"
+	Summary       string   `json:"summary"`                  // concise 1-2 sentence action summary
+	Steps         []string `json:"steps,omitempty"`          // concrete numbered remediation steps
+	VendorContact string   `json:"vendor_contact,omitempty"` // explicit vendor escalation advice when vendor-managed
+	CANote        string   `json:"ca_note,omitempty"`        // CA PQC certificate issuance readiness note
 }
 
 // AppendWarning appends w to out.Warnings if not already present.

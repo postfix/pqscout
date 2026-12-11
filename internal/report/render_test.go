@@ -290,3 +290,119 @@ func TestWriteTable_EmptyRiskFallbacks(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteMarkdown_RemediationActionPlanGroupingAndSorting(t *testing.T) {
+	rep := model.ScanReport{
+		SchemaVersion: model.SchemaVersion,
+		Metadata:      model.ScanMetadata{ToolVersion: "1.0.0", PolicyName: "nist", PolicyBase: "nist"},
+		Summary:       model.Summary{Total: 5},
+		Endpoints: []model.EndpointResult{
+			{
+				Target: model.Target{Host: "low.example.com", Port: 443, Protocol: model.ProtocolTLS},
+				Remediation: &model.RemediationPlan{
+					Priority:  "P3-Low",
+					Platform:  "Nginx",
+					Ownership: "self-managed",
+					Summary:   "Maintain Nginx PQC config.",
+					Steps:     []string{"Keep OpenSSL 3.5+ patched."},
+				},
+			},
+			{
+				Target: model.Target{Host: "cf1.example.com", Port: 443, Protocol: model.ProtocolTLS},
+				Remediation: &model.RemediationPlan{
+					Priority:  "P1-High",
+					Platform:  "Cloudflare (CDN/WAF)",
+					Ownership: "cloud-managed",
+					Summary:   "Enable Cloudflare PQC.",
+					Steps:     []string{"Enable TLS 1.3.", "Enable X25519MLKEM768."},
+					CANote:    "CA (Cloudflare): Monitor edge ML-DSA rollout.",
+				},
+			},
+			{
+				Target: model.Target{Host: "ssh1.example.com", Port: 22, Protocol: model.ProtocolSSH},
+				Remediation: &model.RemediationPlan{
+					Priority:  "P1-High",
+					Platform:  "OpenSSH",
+					Ownership: "self-managed",
+					Summary:   "Upgrade OpenSSH to 9.9+.",
+					Steps:     []string{"Set KexAlgorithms mlkem768x25519-sha256."},
+				},
+			},
+			{
+				Target: model.Target{Host: "cf2.example.com", Port: 443, Protocol: model.ProtocolTLS},
+				Remediation: &model.RemediationPlan{
+					Priority:  "P1-High",
+					Platform:  "Cloudflare (CDN/WAF)",
+					Ownership: "cloud-managed",
+					Summary:   "Enable Cloudflare PQC.",
+					Steps:     []string{"Enable TLS 1.3.", "Enable X25519MLKEM768."},
+					CANote:    "CA (DigiCert): Automate CertCentral renewal.",
+				},
+			},
+			{
+				Target: model.Target{Host: "support.example.com", Port: 443, Protocol: model.ProtocolTLS},
+				Remediation: &model.RemediationPlan{
+					Priority:      "P0-Critical",
+					Platform:      "Zendesk",
+					Ownership:     "vendor-managed",
+					Summary:       "Escalate to Zendesk support.",
+					Steps:         []string{"Open Zendesk security ticket."},
+					VendorContact: "Open a security/support ticket with Zendesk requesting X25519MLKEM768.",
+					CANote:        "CA (Let's Encrypt): Keep ACME automation current.",
+				},
+			},
+		},
+	}
+
+	var buf bytes.Buffer
+	if err := WriteMarkdown(&buf, rep); err != nil {
+		t.Fatalf("WriteMarkdown: %v", err)
+	}
+	out := buf.String()
+
+	for _, want := range []string{
+		"## Remediation Action Plan",
+		"[P0-Critical] Zendesk",
+		"Vendor-Managed",
+		"1 endpoint",
+		"Escalate to Zendesk support.",
+		"1. [ ] Open Zendesk security ticket.",
+		"Contact Vendor",
+		"Open a security/support ticket with Zendesk requesting X25519MLKEM768.",
+		"CA (Let's Encrypt): Keep ACME automation current.",
+		"[P1-High] Cloudflare (CDN/WAF)",
+		"Cloud-Managed",
+		"2 endpoints",
+		"CA (Cloudflare): Monitor edge ML-DSA rollout.",
+		"CA (DigiCert): Automate CertCentral renewal.",
+		"[P1-High] OpenSSH",
+		"Self-Managed",
+		"[P3-Low] Nginx",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("WriteMarkdown missing %q\nOutput:\n%s", want, out)
+		}
+	}
+
+	// Verify sort order: P0-Critical -> P1-High (Cloudflare 2 endpoints before OpenSSH 1 endpoint) -> P3-Low
+	idxP0 := strings.Index(out, "[P0-Critical] Zendesk")
+	idxCF := strings.Index(out, "[P1-High] Cloudflare (CDN/WAF)")
+	idxSSH := strings.Index(out, "[P1-High] OpenSSH")
+	idxP3 := strings.Index(out, "[P3-Low] Nginx")
+	if !(idxP0 < idxCF && idxCF < idxSSH && idxSSH < idxP3) {
+		t.Errorf("unexpected remediation sort order: P0=%d CF=%d SSH=%d P3=%d", idxP0, idxCF, idxSSH, idxP3)
+	}
+
+	// Verify section is omitted when no endpoints have Remediation.
+	noRemRep := rep
+	noRemRep.Endpoints = []model.EndpointResult{
+		{Target: model.Target{Host: "plain.example.com", Port: 443, Protocol: model.ProtocolTLS}},
+	}
+	buf.Reset()
+	if err := WriteMarkdown(&buf, noRemRep); err != nil {
+		t.Fatalf("WriteMarkdown without remediation: %v", err)
+	}
+	if strings.Contains(buf.String(), "## Remediation Action Plan") {
+		t.Errorf("WriteMarkdown should omit Remediation Action Plan when no endpoint has Remediation")
+	}
+}

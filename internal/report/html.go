@@ -603,11 +603,145 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     font-size: 0.8rem;
     color: var(--text-muted);
   }
+  .remediation-section {
+    margin-bottom: 20px;
+  }
+  .remediation-section-header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px 16px;
+    margin-bottom: 12px;
+  }
+  .remediation-section-title {
+    margin: 0;
+    font-size: 1.12rem;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .remediation-section-sub {
+    font-size: 0.82rem;
+    color: var(--text-soft);
+  }
+  .remediation-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+    gap: 16px;
+  }
+  @media (max-width: 520px) {
+    .remediation-grid { grid-template-columns: 1fr; }
+  }
+  .rem-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .rem-card-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px 10px;
+  }
+  .rem-title-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .rem-platform {
+    font-size: 0.98rem;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .ownership-badge {
+    display: inline-block;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 700;
+    border: 1px solid transparent;
+  }
+  .ownership-self { background: #f0fdfa; color: #0f766e; border-color: #99f6e4; }
+  .ownership-cloud { background: var(--indigo-soft); color: var(--indigo-dark); border-color: #c7d2fe; }
+  .ownership-vendor { background: #fffbeb; color: #b45309; border-color: #fcd34d; }
+  .btn-filter-rem {
+    appearance: none;
+    border: 1px solid #c7d2fe;
+    background: var(--indigo-soft);
+    color: var(--indigo-dark);
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .btn-filter-rem:hover { background: #e0e7ff; }
+  .btn-filter-rem.active {
+    background: var(--indigo);
+    border-color: var(--indigo);
+    color: #ffffff;
+  }
+  .rem-summary {
+    margin: 0;
+    font-size: 0.85rem;
+    color: var(--text-muted);
+  }
+  .rem-steps {
+    margin: 0 0 0 20px;
+    padding: 0;
+    font-size: 0.83rem;
+    color: var(--text);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .vendor-callout {
+    background: #fffbeb;
+    border: 1px solid #fde68a;
+    border-left: 4px solid #d97706;
+    border-radius: 7px;
+    padding: 9px 12px;
+    font-size: 0.82rem;
+    color: #78350f;
+  }
+  .vendor-callout strong {
+    display: block;
+    margin-bottom: 2px;
+    color: #92400e;
+    text-transform: uppercase;
+    font-size: 0.74rem;
+    letter-spacing: 0.03em;
+  }
+  .ca-note-box {
+    background: var(--indigo-soft);
+    border: 1px solid #c7d2fe;
+    border-left: 4px solid var(--indigo);
+    border-radius: 7px;
+    padding: 9px 12px;
+    font-size: 0.81rem;
+    color: #312e81;
+  }
+  .ca-note-box strong {
+    display: block;
+    margin-bottom: 2px;
+    color: var(--indigo-dark);
+    text-transform: uppercase;
+    font-size: 0.73rem;
+    letter-spacing: 0.03em;
+  }
   @media print {
     body { background: #ffffff; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     .container { padding: 0; max-width: none; }
     .no-print { display: none !important; }
-    .header-card, .kpi-card, .chart-card, .table-card {
+    .header-card, .kpi-card, .chart-card, .rem-card, .table-card {
       box-shadow: none;
       break-inside: avoid;
     }
@@ -675,6 +809,16 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
       </div>
       <div id="chart-servers"></div>
     </div>
+  </section>
+
+  <section class="remediation-section" id="remediation-section" aria-label="Remediation Action Plan">
+    <div class="remediation-section-header">
+      <div>
+        <h2 class="remediation-section-title">Remediation Action Plan</h2>
+        <div class="remediation-section-sub">Prioritized guidance grouped by platform, ownership, and priority</div>
+      </div>
+    </div>
+    <div class="remediation-grid" id="remediation-grid"></div>
   </section>
 
   <section class="table-card" aria-label="Endpoint Assessment Details">
@@ -754,6 +898,29 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     fail:    "#dc2626",
     unknown: "#94a3b8"
   };
+  const PRIORITY_ORDER = ["P0-Critical", "P1-High", "P2-Medium", "P3-Low", "Info"];
+  const PRIORITY_TO_RISK = {
+    "P0-Critical": "critical",
+    "P1-High":     "high",
+    "P2-Medium":   "medium",
+    "P3-Low":      "low",
+    "Info":        "unknown"
+  };
+  const OWNERSHIP_META = {
+    "self-managed":   { label: "Self-Managed",   cls: "ownership-self" },
+    "cloud-managed":  { label: "Cloud-Managed",  cls: "ownership-cloud" },
+    "vendor-managed": { label: "Vendor-Managed", cls: "ownership-vendor" }
+  };
+
+  function remediationGroupKey(rem) {
+    if (!rem) return "";
+    return (rem.platform || "") + "\x00" + (rem.ownership || "") + "\x00" + (rem.priority || "");
+  }
+
+  function formatOwnershipInfo(ownership) {
+    const key = String(ownership || "").toLowerCase();
+    return OWNERSHIP_META[key] || { label: ownership || "Unknown", cls: "ownership-self" };
+  }
 
   function el(tag, attrs, text) {
     const node = document.createElement(tag);
@@ -839,8 +1006,15 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     const sni = t.sni ? String(t.sni) : "";
     const resolvedIP = ep.resolved_ip ? String(ep.resolved_ip) : "";
     const riskSummary = getRiskSummary(ep);
+    const rem = ep.remediation || null;
+    const remKey = remediationGroupKey(rem);
+    const remParts = rem ? [
+      rem.priority || "", rem.platform || "", rem.ownership || "", rem.summary || "",
+      rem.vendor_contact || "", rem.ca_note || "",
+      ...(Array.isArray(rem.steps) ? rem.steps : [])
+    ] : [];
     const searchBlob = [
-      endpoint, sni, resolvedIP, protocol, provider, server, caIssuer, riskSummary
+      endpoint, sni, resolvedIP, protocol, provider, server, caIssuer, riskSummary, ...remParts
     ].join("\n").toLowerCase();
 
     return {
@@ -857,6 +1031,7 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
       riskScore: riskInfo.score,
       riskBadge: riskInfo.badge,
       riskSummary,
+      remKey,
       searchBlob
     };
   });
@@ -946,7 +1121,9 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     protocol: "",
     provider: "",
     ca: "",
-    server: ""
+    server: "",
+    remediationGroup: "",
+    remediationLabel: ""
   };
   const sortState = { col: null, dir: "asc" };
   const expandedRows = new Set();
@@ -1169,6 +1346,7 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
       if (filterState.provider && r.provider !== filterState.provider) return false;
       if (filterState.ca && r.caIssuer !== filterState.ca) return false;
       if (filterState.server && r.server !== filterState.server) return false;
+      if (filterState.remediationGroup && r.remKey !== filterState.remediationGroup) return false;
       if (q && !r.searchBlob.includes(q)) return false;
       return true;
     });
@@ -1366,7 +1544,178 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     }
     grid.appendChild(gradeBox);
 
+    // 5. Endpoint-specific Remediation Plan
+    if (ep.remediation) {
+      const rem = ep.remediation;
+      const remBox = el("div", { class: "detail-box", style: "grid-column: 1 / -1;" });
+      remBox.appendChild(el("h4", null, "Remediation Plan"));
+
+      const head = el("div", { class: "rem-title-group", style: "margin-bottom:8px;" });
+      const rLvl = PRIORITY_TO_RISK[rem.priority] || "unknown";
+      head.appendChild(el("span", { class: "risk-badge risk-" + rLvl }, rem.priority || "Info"));
+      head.appendChild(el("strong", null, rem.platform || "-"));
+      const ownInfo = formatOwnershipInfo(rem.ownership);
+      head.appendChild(el("span", { class: "ownership-badge " + ownInfo.cls }, ownInfo.label));
+      remBox.appendChild(head);
+
+      if (rem.summary) {
+        remBox.appendChild(el("p", { class: "rem-summary", style: "margin-bottom:8px;" }, rem.summary));
+      }
+      if (Array.isArray(rem.steps) && rem.steps.length > 0) {
+        const ol = el("ol", { class: "rem-steps", style: "margin-bottom:8px;" });
+        for (const step of rem.steps) {
+          ol.appendChild(el("li", null, step));
+        }
+        remBox.appendChild(ol);
+      }
+      if (rem.vendor_contact) {
+        const vc = el("div", { class: "vendor-callout", style: "margin-bottom:8px;" });
+        vc.appendChild(el("strong", null, "Contact Vendor"));
+        vc.appendChild(document.createTextNode(rem.vendor_contact));
+        remBox.appendChild(vc);
+      }
+      if (rem.ca_note) {
+        const ca = el("div", { class: "ca-note-box" });
+        ca.appendChild(el("strong", null, "CA PQC Readiness Note"));
+        ca.appendChild(document.createTextNode(rem.ca_note));
+        remBox.appendChild(ca);
+      }
+      grid.appendChild(remBox);
+    }
+
     return grid;
+  }
+
+  function renderRemediationSection() {
+    const section = document.getElementById("remediation-section");
+    const grid = document.getElementById("remediation-grid");
+    if (!section || !grid) return;
+    grid.textContent = "";
+
+    const byKey = new Map();
+    for (const r of rows) {
+      const rem = r.raw.remediation;
+      if (!rem) continue;
+      const key = r.remKey;
+      let grp = byKey.get(key);
+      if (!grp) {
+        grp = {
+          key,
+          platform: rem.platform || "Unknown",
+          ownership: rem.ownership || "self-managed",
+          priority: rem.priority || "Info",
+          summary: rem.summary || "",
+          count: 0,
+          steps: [],
+          stepSet: new Set(),
+          vendorContacts: [],
+          vcSet: new Set(),
+          caNotes: [],
+          caSet: new Set()
+        };
+        byKey.set(key, grp);
+      }
+      grp.count += 1;
+      if (!grp.summary && rem.summary) grp.summary = rem.summary;
+      if (Array.isArray(rem.steps)) {
+        for (const s of rem.steps) {
+          if (s && !grp.stepSet.has(s)) {
+            grp.stepSet.add(s);
+            grp.steps.push(s);
+          }
+        }
+      }
+      if (rem.vendor_contact && !grp.vcSet.has(rem.vendor_contact)) {
+        grp.vcSet.add(rem.vendor_contact);
+        grp.vendorContacts.push(rem.vendor_contact);
+      }
+      if (rem.ca_note && !grp.caSet.has(rem.ca_note)) {
+        grp.caSet.add(rem.ca_note);
+        grp.caNotes.push(rem.ca_note);
+      }
+    }
+
+    const groups = Array.from(byKey.values());
+    if (groups.length === 0) {
+      section.style.display = "none";
+      return;
+    }
+    section.style.display = "";
+
+    groups.sort((a, b) => {
+      const pa = PRIORITY_ORDER.indexOf(a.priority);
+      const pb = PRIORITY_ORDER.indexOf(b.priority);
+      const ra = pa >= 0 ? pa : 99;
+      const rb = pb >= 0 ? pb : 99;
+      if (ra !== rb) return ra - rb;
+      if (a.count !== b.count) return b.count - a.count;
+      return a.platform.localeCompare(b.platform);
+    });
+
+    for (const g of groups) {
+      const card = el("article", { class: "rem-card" });
+
+      const head = el("div", { class: "rem-card-head" });
+      const titleGroup = el("div", { class: "rem-title-group" });
+      const rLvl = PRIORITY_TO_RISK[g.priority] || "unknown";
+      titleGroup.appendChild(el("span", { class: "risk-badge risk-" + rLvl }, g.priority));
+      titleGroup.appendChild(el("span", { class: "rem-platform" }, g.platform));
+      const ownInfo = formatOwnershipInfo(g.ownership);
+      titleGroup.appendChild(el("span", { class: "ownership-badge " + ownInfo.cls }, ownInfo.label));
+      head.appendChild(titleGroup);
+
+      const isActive = filterState.remediationGroup === g.key;
+      const filterLabel = "Filter " + g.count + " affected endpoint" + (g.count === 1 ? "" : "s");
+      const filterBtn = el("button", {
+        type: "button",
+        class: "btn-filter-rem no-print" + (isActive ? " active" : "")
+      }, filterLabel);
+      filterBtn.addEventListener("click", () => {
+        if (filterState.remediationGroup === g.key) {
+          filterState.remediationGroup = "";
+          filterState.remediationLabel = "";
+        } else {
+          filterState.remediationGroup = g.key;
+          filterState.remediationLabel = g.platform + " (" + g.priority + ")";
+          const tbl = document.getElementById("endpoints-table");
+          if (tbl && typeof tbl.scrollIntoView === "function") {
+            tbl.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
+        }
+        renderRemediationSection();
+        applyFiltersAndRender();
+      });
+      head.appendChild(filterBtn);
+      card.appendChild(head);
+
+      if (g.summary) {
+        card.appendChild(el("p", { class: "rem-summary" }, g.summary));
+      }
+      if (g.steps.length > 0) {
+        const ol = el("ol", { class: "rem-steps" });
+        for (const s of g.steps) {
+          ol.appendChild(el("li", null, s));
+        }
+        card.appendChild(ol);
+      }
+      for (const vcText of g.vendorContacts) {
+        const vc = el("div", { class: "vendor-callout" });
+        vc.appendChild(el("strong", null, "Contact Vendor"));
+        vc.appendChild(document.createTextNode(vcText));
+        card.appendChild(vc);
+      }
+      if (g.caNotes.length > 0) {
+        const ca = el("div", { class: "ca-note-box" });
+        ca.appendChild(el("strong", null, "CA PQC Readiness"));
+        for (let i = 0; i < g.caNotes.length; i++) {
+          if (i > 0) ca.appendChild(el("div", { style: "margin-top:4px;" }, g.caNotes[i]));
+          else ca.appendChild(document.createTextNode(g.caNotes[i]));
+        }
+        card.appendChild(ca);
+      }
+
+      grid.appendChild(card);
+    }
   }
 
   function renderTable() {
@@ -1385,6 +1734,19 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
       clearBtn.addEventListener("click", () => {
         filterState.server = "";
         renderAllBarCharts();
+        applyFiltersAndRender();
+      });
+      chip.appendChild(clearBtn);
+      chipWrap.appendChild(chip);
+    }
+    if (filterState.remediationGroup) {
+      const chip = el("span", { class: "filter-chip" });
+      chip.appendChild(document.createTextNode("Plan: " + filterState.remediationLabel));
+      const clearBtn = el("button", { type: "button", "aria-label": "Clear remediation plan filter" }, "×");
+      clearBtn.addEventListener("click", () => {
+        filterState.remediationGroup = "";
+        filterState.remediationLabel = "";
+        renderRemediationSection();
         applyFiltersAndRender();
       });
       chip.appendChild(clearBtn);
@@ -1541,6 +1903,8 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     filterState.provider = "";
     filterState.ca = "";
     filterState.server = "";
+    filterState.remediationGroup = "";
+    filterState.remediationLabel = "";
     document.getElementById("filter-search").value = "";
     document.getElementById("filter-risk").value = "";
     document.getElementById("filter-protocol").value = "";
@@ -1548,6 +1912,7 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     document.getElementById("filter-ca").value = "";
     renderRiskDonut();
     renderAllBarCharts();
+    renderRemediationSection();
     applyFiltersAndRender();
   });
 
@@ -1568,6 +1933,7 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
   renderRiskDonut();
   renderDimensionsChart();
   renderAllBarCharts();
+  renderRemediationSection();
   renderTable();
 })();
 </script>

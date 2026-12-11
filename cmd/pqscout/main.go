@@ -279,6 +279,7 @@ func buildReport(scanStart time.Time, skippedNmapPorts, targetsTotal int, pol po
 			endpoints[i].TLS.CAIssuer = certinspect.ExtractCAIssuer(endpoints[i].TLS.CertChain[0])
 		}
 		endpoints[i].Grade = policy.Evaluate(endpoints[i], pol, now)
+		endpoints[i].Remediation = policy.BuildRemediation(endpoints[i], pol)
 		if endpoints[i].Error != nil {
 			summary.Errored++
 		}

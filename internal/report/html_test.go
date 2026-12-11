@@ -265,6 +265,15 @@ func TestWriteHTML_XSSAndScriptBreakoutEscaping(t *testing.T) {
 	rep.Endpoints[0].TLS.CertChain[0].Issuer = xssPayload
 	rep.Endpoints[0].Grade.Risk.Summary = xssPayload
 	rep.Endpoints[2].Error.Message = xssPayload
+	rep.Endpoints[0].Remediation = &model.RemediationPlan{
+		Priority:      "P1-High",
+		Platform:      xssPayload,
+		Ownership:     "vendor-managed",
+		Summary:       xssPayload,
+		Steps:         []string{xssPayload},
+		VendorContact: xssAttrPayload,
+		CANote:        xssPayload,
+	}
 
 	var buf bytes.Buffer
 	if err := WriteHTML(&buf, rep); err != nil {
@@ -321,5 +330,75 @@ func TestWriteHTML_EmptyReport(t *testing.T) {
 	}
 	if decoded.Summary.Risk == nil || decoded.Summary.Overall == nil {
 		t.Errorf("expected normalized summary maps, got %+v", decoded.Summary)
+	}
+}
+
+func TestWriteHTML_RemediationActionPlanAndDrawer(t *testing.T) {
+	rep := sampleHTMLReport()
+	rep.Endpoints[0].Remediation = &model.RemediationPlan{
+		Priority:  "P3-Low",
+		Platform:  "Cloudflare (CDN/WAF)",
+		Ownership: "cloud-managed",
+		Summary:   "Maintain Cloudflare TLS 1.3 and X25519MLKEM768 configuration.",
+		Steps:     []string{"Verify Post-Quantum Key Agreement remains enabled."},
+		CANote:    "CA (DigiCert): DigiCert offers PQC/ML-DSA testing via CertCentral.",
+	}
+	rep.Endpoints[1].Remediation = &model.RemediationPlan{
+		Priority:  "P1-High",
+		Platform:  "OpenSSH",
+		Ownership: "self-managed",
+		Summary:   "Upgrade OpenSSH to 9.9+ and enable mlkem768x25519-sha256.",
+		Steps:     []string{"Upgrade to OpenSSH 9.9+.", "Reload sshd."},
+	}
+	rep.Endpoints = append(rep.Endpoints, model.EndpointResult{
+		Target: model.Target{Host: "acme.zendesk.com", Port: 443, Protocol: model.ProtocolTLS, SNI: "acme.zendesk.com", Source: "cli"},
+		Grade: model.GradeVerdict{
+			Overall: model.GradeFail,
+			Risk:    model.RiskAssessment{Score: 80, Level: model.RiskCritical, Summary: "No PQC KEX."},
+		},
+		Remediation: &model.RemediationPlan{
+			Priority:      "P0-Critical",
+			Platform:      "Zendesk",
+			Ownership:     "vendor-managed",
+			Summary:       "Escalate to Zendesk support.",
+			Steps:         []string{"Open Zendesk ticket."},
+			VendorContact: "Open a security/support ticket with Zendesk requesting X25519MLKEM768.",
+			CANote:        "CA (Let's Encrypt): Keep ACME automation current.",
+		},
+	})
+
+	var buf bytes.Buffer
+	if err := WriteHTML(&buf, rep); err != nil {
+		t.Fatalf("WriteHTML: %v", err)
+	}
+	out := buf.String()
+
+	for _, want := range []string{
+		`id="remediation-section"`,
+		"Remediation Action Plan",
+		"Remediation Plan",
+		"Contact Vendor",
+		"CA PQC Readiness",
+		"Self-Managed",
+		"Cloud-Managed",
+		"Vendor-Managed",
+		"affected endpoint",
+		"remediationGroup",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("HTML output missing %q", want)
+		}
+	}
+	if strings.Contains(out, ".innerHTML") {
+		t.Errorf("HTML template JS must not use innerHTML")
+	}
+
+	rawJSON := extractEmbeddedReportJSON(t, out)
+	var decoded model.ScanReport
+	if err := json.Unmarshal([]byte(rawJSON), &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if decoded.Endpoints[3].Remediation == nil || decoded.Endpoints[3].Remediation.VendorContact == "" {
+		t.Errorf("decoded remediation missing VendorContact: %+v", decoded.Endpoints[3].Remediation)
 	}
 }
