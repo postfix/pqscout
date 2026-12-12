@@ -1234,6 +1234,28 @@ classical_hygiene:
 	}
 }
 
+func TestFailMissingTLS13ClearsWarnInCompile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "both-tls13.yaml")
+	body := `
+base: nist
+classical_hygiene:
+  warn_missing_tls13: true
+  fail_missing_tls13: true
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := Load("nist", path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !pol.ClassicalHygiene.FailMissingTLS13 || pol.ClassicalHygiene.WarnMissingTLS13 {
+		t.Fatalf("expected fail_missing_tls13 to clear warn, got fail=%v warn=%v",
+			pol.ClassicalHygiene.FailMissingTLS13, pol.ClassicalHygiene.WarnMissingTLS13)
+	}
+}
+
 func TestNISTHVAAcceleratedCutoffs(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	nist, err := Load("nist", "")

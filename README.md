@@ -78,6 +78,9 @@ pqscout https://example.com quic://example.com dtls://vpn.example.com openvpn://
 # Audit under NSA CNSA 2.0 policy
 pqscout --policy cnsa2 https://example.com ike://vpn.example.com --json-out cnsa2-report.json
 
+# Audit a high-sensitivity / HVA inventory under IR 8547 accelerated deadlines (OMB M-26-15)
+pqscout --targets hva.txt --policy nist-hva --json-out hva.json --html-out hva.html
+
 # Scan an inventory file at high speed (thousands of hosts)
 pqscout --targets perimeter.txt --concurrency 128 --timeout 3s --per-host-delay 10ms --json-out perimeter.json --md-out perimeter.md
 
@@ -178,6 +181,8 @@ jq -r '.endpoints[] | select(.grade.risk.level == "critical" or .grade.risk.leve
 | **`nist-hva`** | NIST IR 8547 §4 / OMB M-26-15 accelerated (HVA / high-impact) | Same approved groups as `nist` | Same as `nist` | Same as `nist` | Same key minima as `nist`; warn > `2030-12-31`, **fail > `2031-12-31`** (classical cert lifetime past PQC-signature deadline) | Min TLS 1.2; **fails if TLS 1.3 missing** (support required; TLS 1.2 may remain); same weak-cipher/IKEv1 hygiene as `nist` |
 | **`cnsa2`** | NSA CNSA 2.0 (National Security Systems) | `SecP384r1MLKEM1024`, `MLKEM1024` only | `mlkem1024nistp384-sha384` only | `ML-KEM-1024` only (`USE_PPK` = fail) | RSA >= 3072, ECC >= 384, **EdDSA disallowed**; warn > `2028-12-31`, fail > `2030-12-31` | **Min TLS 1.3**, `TLS_AES_256_GCM_SHA384` only; SSH AES-256 + SHA2-384/512 only; IKEv2 `AES-256-GCM-16` only; **any IKEv1 = fail** |
 | **`bsi-anssi`** | BSI TR-02102 / ANSSI (Hybrid-Mandatory EU) | Hybrid only: `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024` | `mlkem768*`, `mlkem1024*`, `sntrup761*` | `ML-KEM-768`, `ML-KEM-1024` (`USE_PPK` = warn) | RSA >= 2048 (warn < 3072), ECC >= 256, EdDSA allowed; warn > `2030-12-31`, fail > `2035-12-31` | Min TLS 1.2; warns on any TLS 1.2 CBC, `TLS_RSA_*` KEX, IKEv2 CBC, or dual IKEv1 |
+
+`nist-hva` keeps default `nist` PQC KEX rules and only tightens migration cutoffs for operator-selected high-sensitivity target lists. It does **not** auto-classify assets as HVA, does **not** require ML-DSA leaf certificates today, and does **not** ban TLS 1.2 when TLS 1.3 is also offered (OMB M-26-15 requires TLS 1.3 *support*). Classical certificate `notAfter` past `2031-12-31` is treated as a fail for accelerated signature-migration planning (IR 8547 §4).
 
 ### Risk Score Scale (`0–100`)
 Each endpoint is scored across three independent dimensions (`KEX/HNDL` up to 50 pts + `Auth/Lifetime` up to 25 pts + `Classical Hygiene` up to 25 pts):

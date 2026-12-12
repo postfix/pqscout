@@ -431,6 +431,10 @@ func compilePolicy(pol *Policy) error {
 	default:
 		return fmt.Errorf("invalid tls12_cbc_policy %q: must be \"ignore\", \"cbc_only\", or \"any\"", pol.ClassicalHygiene.TLS12CBCPolicy)
 	}
+	// Fail wins over warn when both are set in a custom overlay.
+	if pol.ClassicalHygiene.FailMissingTLS13 {
+		pol.ClassicalHygiene.WarnMissingTLS13 = false
+	}
 	for _, patterns := range [][]string{
 		pol.ClassicalHygiene.FailSSHKEX,
 		pol.ClassicalHygiene.AllowedSSHCiphers,
