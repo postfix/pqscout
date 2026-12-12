@@ -25,6 +25,23 @@ func TestLoadBuiltinProfiles(t *testing.T) {
 		t.Fatalf("unexpected nist classical_hygiene: %+v", defPol.ClassicalHygiene)
 	}
 
+	hva, err := Load("nist-hva", "")
+	if err != nil {
+		t.Fatalf("Load(\"nist-hva\", \"\") error = %v", err)
+	}
+	if hva.Name != "nist-hva" || hva.Base != "nist-hva" {
+		t.Fatalf("nist-hva policy = (%q, %q)", hva.Name, hva.Base)
+	}
+	if hva.AuthLifetime.WarnExpiryAfter != "2030-12-31" || hva.AuthLifetime.FailExpiryAfter != "2031-12-31" {
+		t.Fatalf("unexpected nist-hva auth_lifetime: %+v", hva.AuthLifetime)
+	}
+	if hva.ClassicalHygiene.MinTLSVersion != "TLS 1.2" || hva.ClassicalHygiene.WarnMissingTLS13 || !hva.ClassicalHygiene.FailMissingTLS13 {
+		t.Fatalf("unexpected nist-hva classical_hygiene: %+v", hva.ClassicalHygiene)
+	}
+	if len(hva.KEX.ApprovedTLSGroups) != len(defPol.KEX.ApprovedTLSGroups) {
+		t.Fatalf("nist-hva KEX groups should match nist: got %v want %v", hva.KEX.ApprovedTLSGroups, defPol.KEX.ApprovedTLSGroups)
+	}
+
 	cnsa, err := Load("cnsa2", "")
 	if err != nil {
 		t.Fatalf("Load(\"cnsa2\", \"\") error = %v", err)
@@ -1214,5 +1231,71 @@ classical_hygiene:
 	}
 	if v := Evaluate(ikePass, customPol, now); v.KEXHNDL.Status != model.GradeFail {
 		t.Fatalf("ML-KEM-768 under custom ML-KEM-1024-only policy = %+v, want fail", v.KEXHNDL)
+	}
+}
+
+func TestNISTHVAAcceleratedCutoffs(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	nist, err := Load("nist", "")
+	if err != nil {
+		t.Fatalf("Load nist: %v", err)
+	}
+	hva, err := Load("nist-hva", "")
+	if err != nil {
+		t.Fatalf("Load nist-hva: %v", err)
+	}
+
+	// TLS 1.2-only + classical leaf lasting into 2034: soft under nist, hard under nist-hva.
+	ep := model.EndpointResult{
+		Target: model.Target{Host: "hva.example.com", Port: 443, Protocol: model.ProtocolTLS},
+		TLS: &model.TLSResult{
+			NegotiatedVersion:    "TLS 1.2",
+			AcceptedVersions:     []string{"TLS 1.2"},
+			PQCGroupScanComplete: true,
+			CipherScanComplete:   true,
+			SupportedGroups: []model.NamedGroupInfo{
+				{Name: "X25519MLKEM768", IsPQC: true, IsHybrid: true, NISTLevel: 3},
+			},
+			PQCKEXPreferred: boolPtr(true),
+			CertChain: []model.CertInfo{
+				{
+					Position:           0,
+					SignatureAlgorithm: "SHA256-RSA",
+					PublicKeyAlgorithm: "RSA",
+					PublicKeyBits:      2048,
+					NotAfter:           time.Date(2034, 6, 1, 0, 0, 0, 0, time.UTC),
+				},
+			},
+			ChainTrust: &model.ChainTrustInfo{Trusted: true},
+		},
+	}
+
+	nistGrade := Evaluate(ep, nist, now)
+	if nistGrade.ClassicalHygiene.Status != model.GradeWarn {
+		t.Fatalf("nist hygiene = %q, want warn (missing TLS 1.3)", nistGrade.ClassicalHygiene.Status)
+	}
+	if nistGrade.AuthLifetime.Status != model.GradeWarn {
+		t.Fatalf("nist auth = %q, want warn (expires after 2030, before 2035)", nistGrade.AuthLifetime.Status)
+	}
+
+	hvaGrade := Evaluate(ep, hva, now)
+	if hvaGrade.ClassicalHygiene.Status != model.GradeFail {
+		t.Fatalf("nist-hva hygiene = %q (%v), want fail (TLS 1.3 required)", hvaGrade.ClassicalHygiene.Status, hvaGrade.ClassicalHygiene.Reasons)
+	}
+	if hvaGrade.AuthLifetime.Status != model.GradeFail {
+		t.Fatalf("nist-hva auth = %q (%v), want fail (expires after 2031)", hvaGrade.AuthLifetime.Status, hvaGrade.AuthLifetime.Reasons)
+	}
+	if hvaGrade.KEXHNDL.Status != model.GradePass {
+		t.Fatalf("nist-hva kex = %q, want pass (approved hybrid present)", hvaGrade.KEXHNDL.Status)
+	}
+
+	// TLS 1.2+1.3 still OK under nist-hva: OMB requires support for 1.3, not removal of 1.2.
+	with13 := ep
+	with13TLS := *ep.TLS
+	with13TLS.AcceptedVersions = []string{"TLS 1.3", "TLS 1.2"}
+	with13TLS.NegotiatedVersion = "TLS 1.3"
+	with13.TLS = &with13TLS
+	if got := Evaluate(with13, hva, now).ClassicalHygiene.Status; got != model.GradePass {
+		t.Fatalf("nist-hva hygiene with TLS 1.2+1.3 = %q, want pass", got)
 	}
 }

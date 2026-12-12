@@ -45,6 +45,7 @@ type ClassicalHygienePolicy struct {
 	MinTLSVersion       string
 	AllowedTLS13Ciphers []string
 	WarnMissingTLS13    bool
+	FailMissingTLS13    bool
 	TLS12CBCPolicy      string
 	WarnTLSRSAKEX       bool
 	FailSSHKEX          []string
@@ -90,6 +91,7 @@ type ClassicalHygieneOverride struct {
 	MinTLSVersion       *string  `yaml:"min_tls_version"`
 	AllowedTLS13Ciphers []string `yaml:"allowed_tls13_ciphers"`
 	WarnMissingTLS13    *bool    `yaml:"warn_missing_tls13"`
+	FailMissingTLS13    *bool    `yaml:"fail_missing_tls13"`
 	TLS12CBCPolicy      *string  `yaml:"tls12_cbc_policy"`
 	WarnTLSRSAKEX       *bool    `yaml:"warn_tls_rsa_kex"`
 	FailSSHKEX          []string `yaml:"fail_ssh_kex"`
@@ -140,6 +142,41 @@ func builtinProfile(name string) (Policy, error) {
 			ClassicalHygiene: ClassicalHygienePolicy{
 				MinTLSVersion:    "TLS 1.2",
 				WarnMissingTLS13: true,
+				TLS12CBCPolicy:   "cbc_only",
+				FailSSHKEX:       slices.Clone(commonFailSSHKEX),
+				FailSSHCiphers:   slices.Clone(commonFailSSHCiphers),
+				WarnSSHCiphers:   []string{"aes*-cbc"},
+				FailSSHMACs:      slices.Clone(commonFailSSHMACs),
+			},
+		}, nil
+	case "nist-hva":
+		// Accelerated IR 8547 / OMB M-26-15 schedule for HVA, high-impact, and
+		// other high-sensitivity systems: PQC key establishment by 2030-12-31,
+		// PQC signatures by 2031-12-31, and TLS 1.3 by 2030-01-02.
+		return Policy{
+			Name: "nist-hva",
+			Base: "nist-hva",
+			KEX: KEXPolicy{
+				ApprovedTLSGroups:         []string{"X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024", "MLKEM768", "MLKEM1024"},
+				ApprovedSSHKEX:            []string{"mlkem768x25519-sha256", "mlkem768nistp256-sha256", "mlkem1024nistp384-sha384", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com"},
+				ApprovedIKEPQC:            []string{"ML-KEM-768", "ML-KEM-1024"},
+				WarnOnlyTLSGroups:         []string{"X25519Kyber768Draft00", "MLKEM512"},
+				WarnOnlyIKEPQC:            []string{"ML-KEM-512"},
+				AllowIKEPPKWarn:           true,
+				RequireHybrid:             false,
+				WarnOnClassicalPreference: true,
+			},
+			AuthLifetime: AuthLifetimePolicy{
+				MinRSABits:      2048,
+				MinECCBits:      256,
+				AllowEdDSA:      true,
+				WarnExpiryAfter: "2030-12-31",
+				FailExpiryAfter: "2031-12-31",
+			},
+			ClassicalHygiene: ClassicalHygienePolicy{
+				MinTLSVersion:    "TLS 1.2",
+				WarnMissingTLS13: false,
+				FailMissingTLS13: true, // OMB M-26-15: support TLS 1.3 (TLS 1.2 may remain alongside)
 				TLS12CBCPolicy:   "cbc_only",
 				FailSSHKEX:       slices.Clone(commonFailSSHKEX),
 				FailSSHCiphers:   slices.Clone(commonFailSSHCiphers),
@@ -348,6 +385,9 @@ func applyOverrides(pol *Policy, ov PolicyOverride) {
 		}
 		if ov.ClassicalHygiene.WarnMissingTLS13 != nil {
 			pol.ClassicalHygiene.WarnMissingTLS13 = *ov.ClassicalHygiene.WarnMissingTLS13
+		}
+		if ov.ClassicalHygiene.FailMissingTLS13 != nil {
+			pol.ClassicalHygiene.FailMissingTLS13 = *ov.ClassicalHygiene.FailMissingTLS13
 		}
 		if ov.ClassicalHygiene.TLS12CBCPolicy != nil {
 			pol.ClassicalHygiene.TLS12CBCPolicy = *ov.ClassicalHygiene.TLS12CBCPolicy
@@ -979,8 +1019,13 @@ func evaluateTLSClassicalHygiene(tlsRes *model.TLSResult, pol ClassicalHygienePo
 		return acc.finish("")
 	}
 
-	if pol.WarnMissingTLS13 && !hasTLS13 {
-		acc.add(model.GradeWarn, "TLS 1.3 is not supported")
+	if !hasTLS13 {
+		switch {
+		case pol.FailMissingTLS13:
+			acc.add(model.GradeFail, "TLS 1.3 is not supported")
+		case pol.WarnMissingTLS13:
+			acc.add(model.GradeWarn, "TLS 1.3 is not supported")
+		}
 	}
 
 	return acc.finish("TLS versions and cipher suites meet policy hygiene requirements")
