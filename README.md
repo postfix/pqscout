@@ -175,7 +175,7 @@ jq -r '.endpoints[] | select(.grade.risk.level == "critical" or .grade.risk.leve
 | Policy (`--policy`) | Intended Standard | TLS / QUIC / DTLS / OpenVPN PQC KEX | SSH PQC KEX | IPsec / IKEv2 PQC | Auth / Key Minimums & Expiry Cutoffs | Classical Hygiene |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`nist`** *(default)* | NIST IR 8547 (Commercial / Enterprise) | `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, `MLKEM768`, `MLKEM1024` (`MLKEM512` = warn) | `mlkem768x25519-sha256`, `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384`, `sntrup761*` | `ML-KEM-768`, `ML-KEM-1024` (`ML-KEM-512` & RFC 8784 `USE_PPK` = warn) | RSA >= 2048, ECC >= 256, EdDSA allowed; warn > `2030-12-31`, fail > `2035-12-31` | Min TLS 1.2 (warns if TLS 1.3 missing); fails TLS 1.0/1.1, RC4/3DES/NULL/SHA1/MD5; IKEv1 alongside IKEv2 = warn |
-| **`nist-hva`** | NIST IR 8547 accelerated (HVA / high-impact / OMB M-26-15) | Same approved groups as `nist` | Same as `nist` | Same as `nist` | RSA >= 2048, ECC >= 256, EdDSA allowed; warn > `2030-12-31`, **fail > `2031-12-31`** (PQC signature deadline) | Min TLS 1.2; **fails if TLS 1.3 missing** (TLS 1.2 may remain alongside); same weak-cipher/IKEv1 hygiene as `nist` |
+| **`nist-hva`** | NIST IR 8547 §4 / OMB M-26-15 accelerated (HVA / high-impact) | Same approved groups as `nist` | Same as `nist` | Same as `nist` | Same key minima as `nist`; warn > `2030-12-31`, **fail > `2031-12-31`** (classical cert lifetime past PQC-signature deadline) | Min TLS 1.2; **fails if TLS 1.3 missing** (support required; TLS 1.2 may remain); same weak-cipher/IKEv1 hygiene as `nist` |
 | **`cnsa2`** | NSA CNSA 2.0 (National Security Systems) | `SecP384r1MLKEM1024`, `MLKEM1024` only | `mlkem1024nistp384-sha384` only | `ML-KEM-1024` only (`USE_PPK` = fail) | RSA >= 3072, ECC >= 384, **EdDSA disallowed**; warn > `2028-12-31`, fail > `2030-12-31` | **Min TLS 1.3**, `TLS_AES_256_GCM_SHA384` only; SSH AES-256 + SHA2-384/512 only; IKEv2 `AES-256-GCM-16` only; **any IKEv1 = fail** |
 | **`bsi-anssi`** | BSI TR-02102 / ANSSI (Hybrid-Mandatory EU) | Hybrid only: `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024` | `mlkem768*`, `mlkem1024*`, `sntrup761*` | `ML-KEM-768`, `ML-KEM-1024` (`USE_PPK` = warn) | RSA >= 2048 (warn < 3072), ECC >= 256, EdDSA allowed; warn > `2030-12-31`, fail > `2035-12-31` | Min TLS 1.2; warns on any TLS 1.2 CBC, `TLS_RSA_*` KEX, IKEv2 CBC, or dual IKEv1 |
 
@@ -248,7 +248,7 @@ Supply a YAML 1.2 or JSON file (`1 MiB` max; unknown fields are rejected strictl
 
 ```yaml
 name: corp-2029
-base: nist                        # nist | cnsa2 | bsi-anssi
+base: nist                        # nist | nist-hva | cnsa2 | bsi-anssi
 kex:
   approved_tls_groups: ["X25519MLKEM768", "SecP384r1MLKEM1024"]
   approved_ssh_kex: ["mlkem768x25519-sha256", "mlkem1024nistp384-sha384"]
@@ -270,6 +270,7 @@ classical_hygiene:
   min_tls_version: "TLS 1.2"      # "TLS 1.2" | "TLS 1.3"
   allowed_tls13_ciphers: []       # e.g. ["TLS_AES_256_GCM_SHA384"]
   warn_missing_tls13: true
+  fail_missing_tls13: false       # true in nist-hva (require TLS 1.3 support)
   tls12_cbc_policy: "cbc_only"    # "cbc_only" | "any" | "ignore"
   warn_tls_rsa_kex: false
   fail_ssh_kex: ["*-sha1*", "diffie-hellman-group1-*"]
