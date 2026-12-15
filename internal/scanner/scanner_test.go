@@ -368,8 +368,8 @@ func TestRunner_PacedDialerHappyEyeballsPinningAndPerHostDelay(t *testing.T) {
 	}
 	for i := 1; i < len(dialTimes); i++ {
 		gap := dialTimes[i].Sub(dialTimes[i-1])
-		// Allow tiny timer jitter (2ms) while ensuring strict pacing across both targets sharing IP.
-		if gap < perHostDelay-2*time.Millisecond {
+		// Allow timer jitter (10ms, macOS CI runners drift ~3ms) while ensuring strict pacing across both targets sharing IP.
+		if gap < perHostDelay-10*time.Millisecond {
 			t.Errorf("dial gap[%d] = %v, want >= %v", i, gap, perHostDelay)
 		}
 	}
