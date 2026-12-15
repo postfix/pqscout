@@ -76,6 +76,7 @@ type cliOptions struct {
 	portScanRate     int
 	includeQUIC      bool
 	dnsServers       string
+	dnsConcurrency   int
 	noCloudDetect    bool
 	noHTTPProbe      bool
 	policyName       string
@@ -130,12 +131,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return 3
 		}
 		discoveredTargets, _, err = discoverFunc(ctx, discover.Options{
-			Domains:      domains,
-			Ports:        ports,
-			IncludeQUIC:  opts.includeQUIC,
-			PortScanner:  opts.portScanner,
-			PortScanRate: opts.portScanRate,
-			Progress:     stderr,
+			Domains:        domains,
+			Ports:          ports,
+			IncludeQUIC:    opts.includeQUIC,
+			PortScanner:    opts.portScanner,
+			PortScanRate:   opts.portScanRate,
+			DNSServers:     parseCommaList(opts.dnsServers),
+			DNSConcurrency: opts.dnsConcurrency,
+			Progress:       stderr,
 		})
 		if ctx.Err() != nil {
 			_, _ = fmt.Fprintf(stderr, "scan cancelled: %v\n", ctx.Err())
@@ -417,6 +420,7 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, []string, int, boo
 	fs.StringVar(&opts.portScanner, "portscanner", "builtin", "Discovery TCP port scanner backend (builtin, naabu)")
 	fs.IntVar(&opts.portScanRate, "portscan-rate", 500, "Max dials/sec for discovery port scan")
 	fs.BoolVar(&opts.includeQUIC, "include-quic", false, "Also probe QUIC/HTTP3 on open TCP 443 hosts during --domain discovery")
+	fs.IntVar(&opts.dnsConcurrency, "dns-concurrency", 0, "Max in-flight DNS queries during --domain discovery (0 = default 200)")
 	fs.StringVar(&opts.dnsServers, "dns-servers", "", "Comma-separated DNS servers (e.g. 1.1.1.1:53,8.8.8.8:53) to bypass systemd-resolved")
 	fs.BoolVar(&opts.noCloudDetect, "no-cloud-detect", false, "Disable cloud/CDN IP attribution")
 	fs.BoolVar(&opts.noHTTPProbe, "no-http-probe", false, "Disable single HEAD / HTTP header probe for gateway/server detection")

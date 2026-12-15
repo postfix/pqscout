@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +35,8 @@ type Options struct {
 	PortScanRate        int
 	PortScanConcurrency int
 	PortScanTimeout     time.Duration
+	DNSServers          []string
+	DNSConcurrency      int
 	Progress            io.Writer
 
 	// Optional test hooks.
@@ -72,7 +75,9 @@ func Run(ctx context.Context, opts Options) ([]model.Target, Stats, error) {
 	}
 	resolveFn := opts.ResolveFunc
 	if resolveFn == nil {
-		resolveFn = ResolveHosts
+		resolveFn = func(ctx context.Context, hosts []string) (map[string][]string, string, error) {
+			return ResolveHostsWithConcurrency(ctx, hosts, opts.DNSConcurrency, opts.DNSServers)
+		}
 	}
 	scanFn := opts.PortScanFunc
 	if scanFn == nil {
@@ -457,19 +462,26 @@ func ParseSubdomainText(raw, rootDomain string) []string {
 
 // ResolveHosts resolves hostnames to globally routable public IPs using dnsx when
 // installed, falling back to a high-concurrency pure-Go UDP DNS resolver (1.1.1.1 / 8.8.8.8).
-func ResolveHosts(ctx context.Context, hosts []string) (map[string][]string, string, error) {
+func ResolveHosts(ctx context.Context, hosts []string, dnsServers ...string) (map[string][]string, string, error) {
+	return ResolveHostsWithConcurrency(ctx, hosts, 0, dnsServers)
+}
+
+// ResolveHostsWithConcurrency is ResolveHosts with an explicit in-flight query cap.
+// dnsConcurrency <= 0 selects the default (200). Lower it on VPN/split-tunnel links
+// where a 200-query burst at UDP/53 would itself be flagged as abuse.
+func ResolveHostsWithConcurrency(ctx context.Context, hosts []string, dnsConcurrency int, dnsServers []string) (map[string][]string, string, error) {
 	if len(hosts) == 0 {
 		return map[string][]string{}, "none", nil
 	}
 
 	if dnsxBin := FindBinary("dnsx"); dnsxBin != "" {
-		ipMap, err := resolveWithDNSX(ctx, dnsxBin, hosts)
+		ipMap, err := resolveWithDNSX(ctx, dnsxBin, hosts, dnsServers, dnsConcurrency)
 		if err == nil {
 			return ipMap, "dnsx", nil
 		}
 	}
 
-	ipMap := resolveBuiltinDNS(ctx, hosts)
+	ipMap := resolveBuiltinDNS(ctx, hosts, dnsServers, dnsConcurrency)
 	return ipMap, "builtin-dns", nil
 }
 
@@ -479,8 +491,16 @@ type dnsxRecord struct {
 	AAAA []string `json:"aaaa"`
 }
 
-func resolveWithDNSX(ctx context.Context, bin string, hosts []string) (map[string][]string, error) {
-	cmd := exec.CommandContext(ctx, bin, "-a", "-resp", "-json", "-silent", "-t", "200")
+func resolveWithDNSX(ctx context.Context, bin string, hosts []string, dnsServers []string, dnsConcurrency int) (map[string][]string, error) {
+	threads := 200
+	if dnsConcurrency > 0 {
+		threads = dnsConcurrency
+	}
+	args := []string{"-a", "-resp", "-json", "-silent", "-t", strconv.Itoa(threads)}
+	if len(dnsServers) > 0 {
+		args = append(args, "-r", strings.Join(dnsServers, ","))
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Stdin = strings.NewReader(strings.Join(hosts, "\n") + "\n")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -539,18 +559,33 @@ func ParseDNSXJSON(r io.Reader) map[string][]string {
 	return out
 }
 
-func resolveBuiltinDNS(ctx context.Context, hosts []string) map[string][]string {
-	// Use direct public UDP resolvers to avoid systemd-resolved stub bottlenecks on thousands of hosts.
+func resolveBuiltinDNS(ctx context.Context, hosts []string, dnsServers []string, dnsConcurrency int) map[string][]string {
+	// Use direct UDP resolvers to avoid systemd-resolved stub bottlenecks on thousands of hosts.
+	// Operator-supplied --dns-servers take precedence (required on split-tunnel/VPN networks
+	// where egress UDP/53 to public resolvers is blocked by an edge firewall).
 	resolvers := []string{"1.1.1.1:53", "8.8.8.8:53"}
+	if len(dnsServers) > 0 {
+		resolvers = make([]string, 0, len(dnsServers))
+		for _, srv := range dnsServers {
+			if _, _, err := net.SplitHostPort(srv); err != nil {
+				srv = net.JoinHostPort(srv, "53")
+			}
+			resolvers = append(resolvers, srv)
+		}
+	}
 	r := &net.Resolver{
 		PreferGo: true,
 		Dial: func(dialCtx context.Context, network, _ string) (net.Conn, error) {
 			d := net.Dialer{Timeout: 2 * time.Second}
-			conn, err := d.DialContext(dialCtx, "udp", resolvers[0])
-			if err != nil {
-				return d.DialContext(dialCtx, "udp", resolvers[1])
+			var err error
+			for _, srv := range resolvers {
+				var conn net.Conn
+				conn, err = d.DialContext(dialCtx, "udp", srv)
+				if err == nil {
+					return conn, nil
+				}
 			}
-			return conn, nil
+			return nil, err
 		},
 	}
 
@@ -568,7 +603,11 @@ func resolveBuiltinDNS(ctx context.Context, hosts []string) map[string][]string 
 		}
 	}()
 
-	workers := min(200, len(hosts))
+	maxWorkers := dnsConcurrency
+	if maxWorkers <= 0 {
+		maxWorkers = 200
+	}
+	workers := min(maxWorkers, len(hosts))
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Add(1)
