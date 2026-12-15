@@ -420,7 +420,7 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, []string, int, boo
 	fs.StringVar(&opts.dnsServers, "dns-servers", "", "Comma-separated DNS servers (e.g. 1.1.1.1:53,8.8.8.8:53) to bypass systemd-resolved")
 	fs.BoolVar(&opts.noCloudDetect, "no-cloud-detect", false, "Disable cloud/CDN IP attribution")
 	fs.BoolVar(&opts.noHTTPProbe, "no-http-probe", false, "Disable single HEAD / HTTP header probe for gateway/server detection")
-	fs.StringVar(&opts.policyName, "policy", "nist", "Built-in policy profile (nist, cnsa2, bsi-anssi)")
+	fs.StringVar(&opts.policyName, "policy", "nist", "Built-in policy profile (nist, nist-hva, cnsa2, bsi-anssi)")
 	fs.StringVar(&opts.policyFile, "policy-file", "", "Path to custom YAML/JSON policy override file")
 	fs.StringVar(&opts.caBundle, "ca-bundle", "", "Path to PEM CA bundle replacing system roots")
 	fs.StringVar(&opts.ehloHost, "ehlo-host", "pqscout.local", "FQDN sent in SMTP EHLO")
