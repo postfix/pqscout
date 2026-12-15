@@ -1511,3 +1511,32 @@ func TestE2EMultiTargetProgressAndDNSServers(t *testing.T) {
 		t.Errorf("Endpoints[0].CloudProvider = %q, want Cloudflare (Zero Trust Tunnel)", rep.Endpoints[0].CloudProvider)
 	}
 }
+
+func TestRun_DomainPassesDNSOptionsToDiscovery(t *testing.T) {
+	origDiscover := discoverFunc
+	t.Cleanup(func() { discoverFunc = origDiscover })
+	var got discover.Options
+	discoverFunc = func(_ context.Context, opts discover.Options) ([]model.Target, discover.Stats, error) {
+		got = opts
+		return nil, discover.Stats{}, nil
+	}
+	var stdout, stderr bytes.Buffer
+	run(context.Background(), []string{
+		"--domain", "example.com", "--no-cloud-detect",
+		"--dns-servers", "10.0.0.53:53, 9.9.9.9",
+		"--dns-concurrency", "10",
+	}, &stdout, &stderr)
+	if want := []string{"10.0.0.53:53", "9.9.9.9"}; !reflect.DeepEqual(got.DNSServers, want) {
+		t.Errorf("DNSServers = %v, want %v", got.DNSServers, want)
+	}
+	if got.DNSConcurrency != 10 {
+		t.Errorf("DNSConcurrency = %d, want 10", got.DNSConcurrency)
+	}
+
+	// Defaults: nothing set -> no servers, concurrency 0 (resolver picks 200).
+	got = discover.Options{}
+	run(context.Background(), []string{"--domain", "example.com", "--no-cloud-detect"}, &stdout, &stderr)
+	if len(got.DNSServers) != 0 || got.DNSConcurrency != 0 {
+		t.Errorf("defaults = %v/%d, want none/0", got.DNSServers, got.DNSConcurrency)
+	}
+}
