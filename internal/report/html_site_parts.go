@@ -19,8 +19,16 @@ func diagReason(s *siteService) string {
 	return "unspecified"
 }
 
-// groupedReasonTable counts non-graded services per class and reason, as static HTML.
-func groupedReasonTable(services []*siteService) string {
+// reasonCount is the number of non-graded services in one class with one reason.
+type reasonCount struct {
+	Class  model.EndpointClass
+	Reason string
+	N      int
+}
+
+// reasonCounts counts non-graded services per class and reason: classes in
+// diagClassOrder, then count descending, then reason.
+func reasonCounts(services []*siteService) []reasonCount {
 	counts := map[model.EndpointClass]map[string]int{}
 	for _, s := range services {
 		if s.class == model.ClassGraded {
@@ -31,26 +39,32 @@ func groupedReasonTable(services []*siteService) string {
 		}
 		counts[s.class][diagReason(s)]++
 	}
+	var out []reasonCount
+	for _, cl := range diagClassOrder {
+		start := len(out)
+		for r, n := range counts[cl] {
+			out = append(out, reasonCount{cl, r, n})
+		}
+		part := out[start:]
+		sort.Slice(part, func(i, j int) bool {
+			if part[i].N != part[j].N {
+				return part[i].N > part[j].N
+			}
+			return part[i].Reason < part[j].Reason
+		})
+	}
+	return out
+}
+
+// groupedReasonTable counts non-graded services per class and reason, as static HTML.
+func groupedReasonTable(services []*siteService) string {
 	var b strings.Builder
 	b.WriteString("<table class=\"site-table\"><thead><tr><th>Class</th><th>Reason</th><th>Services</th></tr></thead><tbody>")
-	any := false
-	for _, cl := range diagClassOrder {
-		var rs []countEntry
-		for r, n := range counts[cl] {
-			rs = append(rs, countEntry{r, n})
-		}
-		sort.Slice(rs, func(i, j int) bool {
-			if rs[i].Count != rs[j].Count {
-				return rs[i].Count > rs[j].Count
-			}
-			return rs[i].Name < rs[j].Name
-		})
-		for _, e := range rs {
-			any = true
-			fmt.Fprintf(&b, "<tr data-group=\"%s|%s\" data-count=\"%d\"><td>%s</td><td>%s</td><td>%d</td></tr>", esc(string(cl)), esc(e.Name), e.Count, classTag(cl), esc(e.Name), e.Count)
-		}
+	rows := reasonCounts(services)
+	for _, e := range rows {
+		fmt.Fprintf(&b, "<tr data-group=\"%s|%s\" data-count=\"%d\"><td>%s</td><td>%s</td><td>%d</td></tr>", esc(string(e.Class)), esc(e.Reason), e.N, classTag(e.Class), esc(e.Reason), e.N)
 	}
-	if !any {
+	if len(rows) == 0 {
 		b.WriteString("<tr><td colspan=\"3\">No non-graded services.</td></tr>")
 	}
 	b.WriteString("</tbody></table>")

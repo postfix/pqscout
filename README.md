@@ -96,6 +96,13 @@ Generate a single self-contained offline HTML5 report with executive KPI cards, 
 
 ![pqscout Executive HTML Report](./docs/images/html-report.png)
 
+### Executive PDF (`--pdf-out FILE.pdf`)
+Writes one self-contained A4 PDF for readers who will not open the HTML: it is built inside the single static binary (no browser, `wkhtmltopdf` or other external tool, no cgo) and works together with `--json-out`, `--md-out` and `--html-out`. A path that cannot be written exits 3, like the other outputs. The output is deterministic: the same report gives byte-identical bytes (creation date = scan time, no random id).
+
+Contents, in order: cover (scope, policy, tool version, scan date, duration, "N of M services PQC-ready"); clickable table of contents (every page has "Page X of Y" and a "Contents" link, and the PDF outline mirrors the contents including every remediation group); executive summary (discovery funnel with the endpoint / service / probe-target definitions, KPI tiles, risk distribution, the three compliance dimensions, service classes with their plain meaning); top critical and high findings; the remediation plan, grouped as in the HTML report; inventory (CA issuers, cloud / CDN providers, servers, TLS key-exchange groups as bar charts); diagnostics (why services are not graded, the CDN "edge, not origin" note, all `pq_intolerant` probe targets, non-graded services); Appendix A (failing and high-risk services, header repeated on every page); Appendix B (methodology and definitions).
+
+The PDF stays readable for large scans (a 10,000 probe-target scan gives about 30 pages): lists are capped and each cap prints an "N more ... see the JSON report" line. Caps: top findings 40, remediation steps 8 per group, reason groups 40, `pq_intolerant` probe targets 1000, non-graded services 300, Appendix A 1500, inventory charts 8 entries each, contents lists the first 30 remediation groups (the outline lists all). Text outside Latin, Greek and Cyrillic (the embedded Go fonts) is printed as `?`.
+
 ### Multi-page HTML site (`--html-out DIR`)
 `--html-out` has two modes. When the path ends in `.html` it writes the single self-contained page above (unchanged). Otherwise (an existing directory, a path ending in `/`, or any path without a `.html` suffix) it writes a static multi-page site into that directory (the directory is created; its parent must exist), meant for scans too big for one page:
 
@@ -324,6 +331,7 @@ classical_hygiene:
 | `--json-out` | `""` | Write canonical JSON (`schema_version: "1.1"`) report with full details to file. |
 | `--md-out` | `""` | Write Markdown summary report to file. |
 | `--html-out` | `""` | HTML report: a path ending in `.html` writes one self-contained executive page; a directory (existing, ending in `/`, or without a `.html` suffix) writes the multi-page static site (see "Multi-page HTML site"). |
+| `--pdf-out` | `""` | Write the executive PDF report (A4, about 15-40 pages; see "Executive PDF"). Pure Go, no external tool. |
 | `--no-cloud-detect` | `false` | Disable Cloud/CDN/Gateway IP, CNAME, PTR, and HTTP header attribution. |
 | `--no-http-probe` | `false` | Disable the single non-redirecting `HEAD /` TLS probe used for gateway & web server header detection. |
 | `--concurrency` | `16` | Maximum concurrent worker goroutines (`> 0`; at most 1 active target per IP lane). |
@@ -497,9 +505,16 @@ The HTML embeds a slimmed copy of the report: cert chains, cipher and group list
 
 ## Architecture & Development
 
-Pipeline: `Discover (discover + portscan) / Load (targets) -> Scan (scanner + tlsprobe/quicprobe/dtlsprobe/openvpnprobe/starttls/certinspect/sshprobe/ikeprobe) -> Enrich (cloudip) -> Evaluate & Remediate (policy) -> Render (report: table/markdown/json/html)`.
+Pipeline: `Discover (discover + portscan) / Load (targets) -> Scan (scanner + tlsprobe/quicprobe/dtlsprobe/openvpnprobe/starttls/certinspect/sshprobe/ikeprobe) -> Enrich (cloudip) -> Evaluate & Remediate (policy) -> Render (report: table/markdown/json/html/pdf)`.
 
 - Build, test, cross-compile & release guide: [BUILD.md](./BUILD.md)
 - Detailed design specification: [docs/designs/pqc-perimeter-assessment.md](./docs/designs/pqc-perimeter-assessment.md)
 
 - Cloud/CDN provider labels are canonicalised in one place (`model.CanonicalCloudProvider`): the IP-range label `Cloudflare` and the header-refined `Cloudflare (CDN/WAF)` are one provider, reported as `Cloudflare (CDN/WAF)` in counts, charts and remediation; sub-products (`AWS (EC2)`, `AWS (CloudFront)`, Zero Trust variants) stay distinct.
+
+### Third-party dependencies (Go modules)
+- `go.yaml.in/yaml/v3` (Apache-2.0 / MIT): policy files.
+- `codeberg.org/go-pdf/fpdf` (MIT): the `--pdf-out` writer. It is the maintained fork; the `github.com/go-pdf/fpdf` path is archived.
+- `golang.org/x/image` (BSD-3-Clause): the embedded Go Regular and Go Bold fonts (also BSD-style, by Bigelow & Holmes) and the glyph coverage check; it pulls `golang.org/x/text` (BSD-3-Clause) for its font parser.
+
+All are linked statically; the build needs no cgo and no external binary.

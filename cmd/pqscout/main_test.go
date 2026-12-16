@@ -489,7 +489,7 @@ func TestUnwritableOutputFilesExit3(t *testing.T) {
 	target := fmt.Sprintf("tls://127.0.0.1:%d?sni=pqc.example.test", port)
 	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
 
-	for _, flagName := range []string{"--json-out", "--md-out", "--html-out"} {
+	for _, flagName := range []string{"--json-out", "--md-out", "--html-out", "--pdf-out"} {
 		t.Run(flagName, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			code := run(context.Background(), []string{
@@ -500,7 +500,40 @@ func TestUnwritableOutputFilesExit3(t *testing.T) {
 			if code != 3 {
 				t.Fatalf("%s exit code = %d, want 3; stderr=%s", flagName, code, stderr.String())
 			}
+			if flagName == "--pdf-out" && !strings.Contains(stderr.String(), "error writing PDF report") {
+				t.Fatalf("--pdf-out stderr lacks the write error: %s", stderr.String())
+			}
 		})
+	}
+}
+
+func TestPDFOutWritesPDFAlongsideOtherOutputs(t *testing.T) {
+	now := time.Now().UTC()
+	pki := generateTestPKI(t, "pqc.example.test", now.Add(-time.Hour), now.Add(365*24*time.Hour))
+	port := startLoopbackTLS(t, &tls.Config{
+		Certificates: []tls.Certificate{pki.leafCert},
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+	})
+	dir := t.TempDir()
+	pdfPath, mdPath := filepath.Join(dir, "r.pdf"), filepath.Join(dir, "r.md")
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{
+		"--per-host-delay", "0s", "--pdf-out", pdfPath, "--md-out", mdPath,
+		fmt.Sprintf("tls://127.0.0.1:%d?sni=pqc.example.test", port),
+	}, &stdout, &stderr)
+	if code == 3 || code == 2 {
+		t.Fatalf("exit code = %d; stderr=%s", code, stderr.String())
+	}
+	b, err := os.ReadFile(pdfPath)
+	if err != nil {
+		t.Fatalf("pdf not written: %v", err)
+	}
+	if !bytes.HasPrefix(b, []byte("%PDF-")) {
+		t.Fatalf("pdf output does not start with %%PDF-: %q", b[:min(8, len(b))])
+	}
+	if _, err := os.Stat(mdPath); err != nil {
+		t.Fatalf("markdown output missing next to the pdf: %v", err)
 	}
 }
 
