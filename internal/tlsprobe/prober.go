@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"slices"
 	"strings"
 	"syscall"
@@ -16,6 +17,7 @@ import (
 	"github.com/postfix/pqscout/internal/model"
 	"github.com/postfix/pqscout/internal/scanner"
 	"github.com/postfix/pqscout/internal/starttls"
+	"github.com/postfix/pqscout/internal/starttls/retry"
 )
 
 var _ model.Prober = (*Prober)(nil)
@@ -115,18 +117,81 @@ func (s *scan) recordAlert(rq request, resp ServerResponse, retries int) {
 	}
 }
 
-func (p *Prober) dialAndUpgrade(ctx context.Context, dial model.DialFunc, target model.Target) (net.Conn, string, error) {
+// dialAndUpgrade dials target and, for STARTTLS protocols, upgrades the connection
+// through starttls.ProbeUpgrade: a close at the banner is repeated once on a fresh
+// connection after the quiet gap, charged to the waiting budget. A failed upgrade is
+// returned as *upgradeFailure carrying the finished probe record.
+func (s *scan) dialAndUpgrade(ctx context.Context, dial model.DialFunc, target model.Target) (net.Conn, string, error) {
 	conn, err := dial(ctx)
 	if err != nil {
 		return nil, "tls_handshake", err
 	}
-	if target.Protocol.IsSTARTTLS() {
-		if err := starttls.Upgrade(ctx, conn, target.Protocol, p.ehloHost); err != nil {
-			_ = conn.Close()
-			return nil, "starttls", err
-		}
+	if !target.Protocol.IsSTARTTLS() {
+		return conn, "", nil
 	}
-	return conn, "", nil
+	first := conn // ProbeUpgrade's first attempt reuses the connection just dialled
+	next := func(c context.Context) (net.Conn, error) {
+		if first != nil {
+			c0 := first
+			first = nil
+			return c0, nil
+		}
+		return dial(scanner.WithRetry(c))
+	}
+	renv := retry.Env{
+		Base: s.base,
+		// ponytail: a spent budget becomes 1ns, i.e. the repeat sleeps ~0 instead of being skipped.
+		Budget: max(s.budget, time.Nanosecond),
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			err := s.env.sleep(ctx, d)
+			if err == nil {
+				s.budget -= d // quiet gaps are charged to the waiting budget
+			}
+			return err
+		},
+		Rand: func(m time.Duration) time.Duration { return time.Duration(s.env.rand() * float64(m)) },
+	}
+	up, rec := starttls.ProbeUpgrade(ctx, renv.NewSession(ctx), next, target.Protocol, s.ehloHost)
+	if up == nil {
+		return nil, "starttls", &upgradeFailure{rec: rec}
+	}
+	retry.Arm(ctx, up, s.base) // post-upgrade I/O gets a fresh base timeout
+	if rec.Retries > 0 {
+		s.out.Probes = append(s.out.Probes, rec) // recovered: keeps the repeat-succeeded throttle evidence
+	}
+	return up, "", nil
+}
+
+// upgradeFailure is a STARTTLS upgrade that ProbeUpgrade already classified.
+type upgradeFailure struct{ rec model.ProbeRecord }
+
+func (e *upgradeFailure) Error() string {
+	if e.rec.Evidence != "" {
+		return e.rec.Evidence
+	}
+	return "starttls upgrade failed: " + string(e.rec.Status)
+}
+
+// Unwrap exposes the starttls sentinel the record stands for, so errors.Is checks on
+// the stage-1 error keep working.
+func (e *upgradeFailure) Unwrap() error {
+	switch {
+	case e.rec.Status == model.StatusThrottled && e.rec.Reason == model.ReasonCircuitOpen:
+		return model.ErrCircuitOpen
+	case e.rec.Reason == model.ReasonProbeBudget:
+		return model.ErrProbeBudgetExceeded
+	case e.rec.Status == model.StatusThrottled:
+		return starttls.ErrTransientThrottle
+	case e.rec.Status == model.StatusClosedByPeer:
+		return starttls.ErrClosedByPeer
+	case e.rec.Status == model.StatusUnsupported && e.rec.Reason == model.ReasonUnsupported:
+		return starttls.ErrSTARTTLSUnsupported
+	case e.rec.Status == model.StatusUnsupported:
+		return starttls.ErrUnsupportedService
+	case e.rec.Status == model.StatusTimeout:
+		return os.ErrDeadlineExceeded
+	}
+	return nil
 }
 
 // stage1State carries what one stage 1 attempt learned out of the retry callback.
@@ -303,7 +368,7 @@ func legacyStage1Error(ctx context.Context, err error, stage string) *model.Endp
 		errors.Is(err, model.ErrProbeBudgetExceeded) {
 		return nil
 	}
-	if f := classifyProbeFailure(ctx, phaseDial, err); f.kind == fClosed || f.kind == fReset {
+	if f := classifyProbeFailure(ctx, phaseDial, err); f.kind == fClosed || f.kind == fReset || f.kind == fRecord {
 		return nil
 	}
 	return classifyStage1Error(err, stage, ctx)

@@ -77,6 +77,7 @@ const (
 	fIOTimeout            // read timeout after connect
 	fThrottle             // 421/BYE or 4xx at STARTTLS
 	fReset                // RST / EPIPE / unexpected EOF
+	fRecord               // STARTTLS upgrade already classified and retried: record rec as is
 )
 
 // failure is a classified probe failure.
@@ -86,6 +87,7 @@ type failure struct {
 	reason   model.Reason
 	evidence string
 	throttle model.ThrottleEvidence
+	rec      model.ProbeRecord // fRecord: the finished record
 }
 
 // classifyProbeFailure maps a dial or I/O error to a failure. It never yields a
@@ -101,6 +103,8 @@ func classifyProbeFailure(ctx context.Context, ph phase, err error) failure {
 		return cut(model.StatusThrottled, model.ReasonCircuitOpen)
 	case ctx.Err() != nil:
 		return cut(model.StatusTimeout, model.ReasonTargetTimeout)
+	case isUpgradeFailure(err):
+		return upgradeFailureOf(err)
 	case errors.Is(err, starttls.ErrTransientThrottle):
 		ev := model.ThrottleStartTLS4xx
 		if msg := strings.ToUpper(err.Error()); strings.Contains(msg, "421") || strings.Contains(msg, "BYE") {
@@ -493,6 +497,9 @@ func (s *scan) run(ctx context.Context, rq request) result {
 				return result{kind: kCut, cut: model.ReasonConnectLost, retries: n}
 			}
 			return result{kind: kFailed, retries: n}
+		case fRecord:
+			s.out.Probes = append(s.out.Probes, f.rec)
+			return result{kind: kFailed, retries: n}
 		case fClosed:
 			// A clean close is not retried. One immediate control tells a peer that
 			// closes this offer (rejected) from one that closes everything.
@@ -593,4 +600,34 @@ func (s *scan) run(ctx context.Context, rq request) result {
 		}
 		return result{kind: kFailed, retries: n}
 	}
+}
+
+func isUpgradeFailure(err error) bool {
+	var uf *upgradeFailure
+	return errors.As(err, &uf)
+}
+
+// upgradeFailureOf maps a classified STARTTLS upgrade failure to a failure kind: cuts
+// end the stage, throttling enters the TLS backoff, unsupported stops the stage, and a
+// close or timeout is final (ProbeUpgrade already ran the repeat).
+func upgradeFailureOf(err error) failure {
+	var uf *upgradeFailure
+	errors.As(err, &uf)
+	rec := uf.rec
+	switch {
+	case rec.Reason == model.ReasonProbeBudget, rec.Reason == model.ReasonCircuitOpen,
+		rec.Reason == model.ReasonTargetTimeout, rec.Reason == model.ReasonBudgetExhausted:
+		return failure{kind: fCut, status: rec.Status, reason: rec.Reason, evidence: rec.Evidence}
+	case rec.Status == model.StatusThrottled:
+		return failure{kind: fThrottle, evidence: rec.Evidence, throttle: rec.Throttle}
+	case rec.Status == model.StatusClosedByPeer, rec.Status == model.StatusTimeout:
+		return failure{kind: fRecord, rec: rec}
+	case rec.Status == model.StatusUnsupported && rec.Reason == model.ReasonUnsupported:
+		return failure{kind: fUnsupported, status: rec.Status, reason: model.ReasonUnsupportedService, evidence: rec.Evidence}
+	case rec.Status == model.StatusUnsupported:
+		return failure{kind: fProto, status: rec.Status, reason: model.ReasonUnsupportedService, evidence: rec.Evidence}
+	case rec.Status == model.StatusRefused:
+		return failure{kind: fRefused, status: rec.Status, reason: rec.Reason, evidence: rec.Evidence}
+	}
+	return failure{kind: fError, status: model.StatusError, reason: model.ReasonProbeError, evidence: rec.Evidence}
 }

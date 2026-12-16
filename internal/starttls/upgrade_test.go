@@ -22,6 +22,9 @@ func startTCPMock(t *testing.T, handler func(net.Conn)) (net.Conn, func()) {
 		t.Fatalf("listen: %v", err)
 	}
 	done := make(chan struct{})
+	// dialed gates the handler until the client's connect() has returned, so a
+	// handler that closes with RST (SetLinger(0)) cannot reset the dial itself.
+	dialed := make(chan struct{})
 	go func() {
 		defer close(done)
 		c, err := ln.Accept()
@@ -29,13 +32,16 @@ func startTCPMock(t *testing.T, handler func(net.Conn)) (net.Conn, func()) {
 			return
 		}
 		defer c.Close()
+		<-dialed
 		handler(c)
 	}()
 	client, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		ln.Close()
+		close(dialed)
 		t.Fatalf("dial: %v", err)
 	}
+	close(dialed)
 	cleanup := func() {
 		client.Close()
 		ln.Close()
