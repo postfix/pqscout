@@ -19,9 +19,7 @@ type htmlTemplateData struct {
 	Duration     string
 	ReportJSON   template.JS
 	OverrideNote string
-	DiagCounts   string
 	FunnelLines  []string
-	DiagRows     []diagRow
 }
 
 var htmlReportTmpl = template.Must(template.New("pqscout-html-report").Parse(htmlReportTemplateSource))
@@ -78,9 +76,7 @@ func WriteHTML(w io.Writer, report model.ScanReport) error {
 		Duration:     duration,
 		ReportJSON:   template.JS(safeJSON),
 		OverrideNote: policyOverrideNote(report.Metadata),
-		DiagCounts:   classCountsLine(report.Summary),
 		FunnelLines:  funnelLines(report.Metadata, report.Summary),
-		DiagRows:     diagnosticRows(report.Endpoints),
 	}
 	return htmlReportTmpl.Execute(w, data)
 }
@@ -214,7 +210,52 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     color: #ffffff;
   }
   .btn-primary:hover { background: var(--indigo-dark); border-color: var(--indigo-dark); }
-  .funnel { margin: 0 0 16px; padding: 10px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; font-weight: 600; }
+  .funnel {
+    margin-bottom: 14px;
+    padding: 12px 18px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    font-size: 0.86rem;
+    color: var(--text-muted);
+    line-height: 1.7;
+  }
+  .policy-override-note {
+    margin-bottom: 14px;
+    padding: 10px 18px;
+    background: var(--med-bg);
+    border: 1px solid var(--med-border);
+    border-radius: var(--radius);
+    color: var(--med);
+    font-weight: 600;
+    font-size: 0.86rem;
+  }
+  .view-tabs { display: flex; gap: 6px; margin-bottom: 16px; border-bottom: 1px solid var(--border-strong); }
+  .view-tab {
+    appearance: none;
+    background: transparent;
+    border: 1px solid transparent;
+    border-bottom: none;
+    border-radius: 8px 8px 0 0;
+    padding: 9px 18px;
+    margin-bottom: -1px;
+    font: inherit;
+    font-weight: 600;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+  .view-tab:hover { color: var(--text); background: var(--surface-subtle); }
+  .view-tab[aria-selected="true"] { background: var(--surface); color: var(--indigo-dark); border-color: var(--border-strong); }
+  .diag-block { padding: 16px 20px; border-bottom: 1px solid var(--border); }
+  .diag-block h2 { margin: 0 0 6px; font-size: 1rem; }
+  .diag-note { margin: 0 0 10px; font-size: 0.82rem; color: var(--text-muted); }
+  .diag-table thead th { cursor: default; }
+  .diag-table tbody td { padding: 8px 14px; border-bottom: 1px solid var(--border); }
+  .diag-trunc { display: inline-block; max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+  .diag-pager { display: flex; gap: 10px; align-items: center; padding: 12px 20px; font-size: 0.84rem; color: var(--text-muted); }
+  .diag-sub td { background: var(--surface-subtle); padding: 6px 14px 12px 34px; }
+  .diag-sub table { font-size: 0.8rem; }
   .kpi-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
@@ -780,6 +821,12 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
   {{end}}<section class="funnel" id="funnel" aria-label="Discovery funnel">{{range .FunnelLines}}<div>{{.}}</div>{{end}}</section>
   <section class="kpi-grid" id="kpi-grid" aria-label="Key Performance Indicators"></section>
 
+  <nav class="view-tabs no-print" id="view-tabs" role="tablist" aria-label="Report views">
+    <button type="button" class="view-tab" role="tab" id="tab-endpoints" aria-selected="true" aria-controls="panel-endpoints">Endpoints</button>
+    <button type="button" class="view-tab" role="tab" id="tab-diagnostics" aria-selected="false" aria-controls="panel-diagnostics">Diagnostics</button>
+  </nav>
+
+  <div id="panel-endpoints" role="tabpanel" aria-labelledby="tab-endpoints">
   <section class="charts-grid" aria-label="Executive Charts">
     <div class="chart-card span-5">
       <div class="chart-header">
@@ -819,23 +866,6 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
         <span class="chart-hint no-print">Click bar to filter</span>
       </div>
       <div id="chart-servers"></div>
-    </div>
-  </section>
-
-  <section class="table-card" id="diagnostics-section" aria-label="Diagnostics">
-    <div class="remediation-section-header">
-      <div>
-        <h2 class="remediation-section-title">Diagnostics</h2>
-        <div class="remediation-section-sub">{{.DiagCounts}}</div>
-      </div>
-    </div>
-    <div class="table-scroll">
-      <table id="diagnostics-table">
-        <thead><tr><th>Endpoint</th><th>Class</th><th>Stage</th><th>Group</th><th>Status</th><th>Reason</th><th>Evidence</th><th>Note</th></tr></thead>
-        <tbody>
-        {{range .DiagRows}}<tr><td>{{.Endpoint}}</td><td>{{.Class}}</td><td>{{.Stage}}</td><td>{{.Group}}</td><td>{{.Status}}</td><td>{{.Reason}}</td><td>{{.Evidence}}</td><td>{{.Note}}</td></tr>
-        {{end}}</tbody>
-      </table>
     </div>
   </section>
 
@@ -898,6 +928,21 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
       </table>
     </div>
   </section>
+  </div>
+
+  <div id="panel-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
+    <section class="table-card" id="diagnostics-section" aria-label="Diagnostics">
+      <div class="diag-block" id="diag-summary"></div>
+      <div class="toolbar no-print">
+        <div class="toolbar-row">
+          <input type="search" id="diag-filter-text" class="search-input" placeholder="Filter endpoints by name, IP, reason or evidence..." aria-label="Filter diagnostics">
+          <select id="diag-filter-class" class="filter-select" aria-label="Filter by endpoint class"><option value="">All Classes</option></select>
+        </div>
+      </div>
+      <div class="table-scroll"><table class="diag-table" id="diag-endpoints"></table></div>
+      <div class="diag-pager" id="diag-pager"></div>
+    </section>
+  </div>
 </div>
 
 <script id="pqscout-report-data" type="application/json">{{.ReportJSON}}</script>
@@ -1961,12 +2006,187 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     });
   }
 
+  // Diagnostics tab. Built lazily on first open from the embedded report; no probe
+  // data is rendered server-side. Graded endpoints are not listed: their rejected
+  // groups are findings shown in the endpoint detail panel.
+  const DIAG_PAGE = 200;
+  const EDGE_NOTE = "result describes the edge, not the origin";
+  const diagState = { built: false, items: [], page: 0, text: "", cls: "" };
+
+  function epClass(ep) { return ep.endpoint_class || "graded"; }
+
+  function epLabel(ep) {
+    const t = ep.target || {};
+    const host = String(t.host || "").replace(/^\[|\]$/g, "");
+    let s = (host.indexOf(":") >= 0 ? "[" + host + "]" : host) + ":" + (t.port || 0) + "/" + (t.protocol || "");
+    if (t.sni && t.sni !== t.host) { s += " (" + t.sni + ")"; }
+    if (ep.resolved_ip && ep.resolved_ip !== t.host) { s += " [" + ep.resolved_ip + "]"; }
+    return s;
+  }
+
+  function withRetries(p) {
+    const r = "retries=" + (p.retries || 0);
+    const ev = p.evidence || "";
+    if (!p.retries || ev.indexOf(r) >= 0) { return ev; }
+    return ev ? r + "; " + ev : r;
+  }
+
+  function diagEntries(ep) {
+    const out = [];
+    for (const p of ep.probes || []) {
+      if (p.status !== "ok") {
+        out.push({ stage: p.stage || "", group: p.group || "", status: p.status || "", reason: p.reason || "", evidence: withRetries(p) });
+      }
+    }
+    if (!out.length && ep.diagnostic) {
+      const d = ep.diagnostic;
+      out.push({ stage: (ep.error && ep.error.stage) || "", group: "", status: d.status || "", reason: d.reason || "", evidence: d.evidence || "" });
+    }
+    return out;
+  }
+
+  function truncCell(text, max) {
+    const full = String(text || "");
+    const span = el("span", { class: "diag-trunc", title: full || null }, full.length > max ? full.slice(0, max - 1) + "…" : full);
+    return span;
+  }
+
+  function diagRow(tbody, cells) {
+    const tr = el("tr");
+    for (const c of cells) {
+      const td = el("td");
+      if (c instanceof Node) { td.appendChild(c); } else { td.textContent = String(c); }
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+    return tr;
+  }
+
+  function diagHead(table, names) {
+    const tr = el("tr");
+    for (const n of names) { tr.appendChild(el("th", null, n)); }
+    table.appendChild(el("thead")).appendChild(tr);
+  }
+
+  function renderDiagSummary() {
+    const box = document.getElementById("diag-summary");
+    const classCounts = new Map();
+    for (const ep of endpoints) { classCounts.set(epClass(ep), (classCounts.get(epClass(ep)) || 0) + 1); }
+    const counts = Array.from(classCounts, ([k, v]) => k + "=" + v).join("  ");
+    box.appendChild(el("h2", null, "Why endpoints are not graded"));
+    box.appendChild(el("p", { class: "diag-note" }, "Endpoints by class: " + counts + " (total " + endpoints.length + ")"));
+    if (endpoints.some(ep => ep.cloud_provider)) {
+      box.appendChild(el("p", { class: "diag-note" }, "CDN / cloud-fronted endpoints: " + EDGE_NOTE + "."));
+    }
+    const groups = new Map();
+    for (const it of diagState.items) {
+      for (const e of it.entries) {
+        const key = [it.cls, e.status, e.reason].join("\u0000");
+        groups.set(key, (groups.get(key) || 0) + 1);
+      }
+    }
+    const sorted = Array.from(groups).sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+    const wrap = el("div", { class: "table-scroll" });
+    const table = el("table", { class: "diag-table", id: "diag-summary-table" });
+    diagHead(table, ["Class", "Status", "Reason", "Count"]);
+    const tbody = el("tbody");
+    for (const [key, n] of sorted) {
+      const [cls, status, reason] = key.split("\u0000");
+      diagRow(tbody, [cls, status, reason || "-", String(n)]);
+    }
+    if (!sorted.length) { diagRow(tbody, ["-", "-", "No non-graded endpoints", "0"]); }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    box.appendChild(wrap);
+  }
+
+  function diagFiltered() {
+    const q = diagState.text.trim().toLowerCase();
+    return diagState.items.filter(it => (!diagState.cls || it.cls === diagState.cls) && (!q || it.hay.indexOf(q) >= 0));
+  }
+
+  function renderDiagList() {
+    const list = diagFiltered();
+    const pages = Math.max(1, Math.ceil(list.length / DIAG_PAGE));
+    diagState.page = Math.min(Math.max(0, diagState.page), pages - 1);
+    const table = document.getElementById("diag-endpoints");
+    table.textContent = "";
+    diagHead(table, ["", "Endpoint", "Class", "Status", "Reason", "Evidence", "Note"]);
+    const tbody = el("tbody");
+    for (const it of list.slice(diagState.page * DIAG_PAGE, (diagState.page + 1) * DIAG_PAGE)) {
+      const d = it.entries[0] || {};
+      const btn = el("button", { type: "button", class: "btn", "aria-expanded": "false", title: "Show probes" }, "▸ " + it.entries.length);
+      const row = diagRow(tbody, [btn, truncCell(it.label, 60), it.cls, d.status || "-", d.reason || "-", truncCell(d.evidence, 60), it.ep.cloud_provider ? EDGE_NOTE + " (" + it.ep.cloud_provider + ")" : ""]);
+      row.firstChild.nextSibling.classList.add("ep-cell");
+      let sub = null;
+      btn.addEventListener("click", () => {
+        if (sub) { sub.remove(); sub = null; btn.setAttribute("aria-expanded", "false"); btn.textContent = "▸ " + it.entries.length; return; }
+        const inner = el("table");
+        diagHead(inner, ["Stage", "Group", "Status", "Reason", "Evidence"]);
+        const ib = el("tbody");
+        for (const e of it.entries) { diagRow(ib, [e.stage, e.group, e.status, e.reason, truncCell(e.evidence, 120)]); }
+        inner.appendChild(ib);
+        sub = el("tr", { class: "diag-sub" });
+        const td = el("td", { colspan: 7 });
+        td.appendChild(inner);
+        sub.appendChild(td);
+        row.after(sub);
+        btn.setAttribute("aria-expanded", "true");
+        btn.textContent = "▾ " + it.entries.length;
+      });
+    }
+    table.appendChild(tbody);
+    const pager = document.getElementById("diag-pager");
+    pager.textContent = "";
+    const prev = el("button", { type: "button", class: "btn", id: "diag-prev" }, "Prev");
+    const next = el("button", { type: "button", class: "btn", id: "diag-next" }, "Next");
+    prev.disabled = diagState.page === 0;
+    next.disabled = diagState.page >= pages - 1;
+    prev.addEventListener("click", () => { diagState.page--; renderDiagList(); });
+    next.addEventListener("click", () => { diagState.page++; renderDiagList(); });
+    pager.append(prev, el("span", null, "Page " + (diagState.page + 1) + " of " + pages + " · " + list.length + " endpoints"), next);
+  }
+
+  function buildDiagnostics() {
+    if (diagState.built) { return; }
+    diagState.built = true;
+    const classes = new Set();
+    for (const ep of endpoints) {
+      const cls = epClass(ep);
+      if (cls === "graded") { continue; }
+      classes.add(cls);
+      const entries = diagEntries(ep);
+      const label = epLabel(ep);
+      const hay = (label + " " + cls + " " + entries.map(e => e.status + " " + e.reason + " " + e.evidence).join(" ")).toLowerCase();
+      diagState.items.push({ ep, cls, label, entries, hay });
+    }
+    const sel = document.getElementById("diag-filter-class");
+    for (const c of Array.from(classes).sort()) { sel.appendChild(el("option", { value: c }, c)); }
+    sel.addEventListener("change", (e) => { diagState.cls = e.target.value; diagState.page = 0; renderDiagList(); });
+    document.getElementById("diag-filter-text").addEventListener("input", (e) => { diagState.text = e.target.value; diagState.page = 0; renderDiagList(); });
+    renderDiagSummary();
+    renderDiagList();
+  }
+
+  function showTab(name) {
+    const diagOn = name === "diagnostics";
+    document.getElementById("panel-endpoints").hidden = diagOn;
+    document.getElementById("panel-diagnostics").hidden = !diagOn;
+    document.getElementById("tab-endpoints").setAttribute("aria-selected", String(!diagOn));
+    document.getElementById("tab-diagnostics").setAttribute("aria-selected", String(diagOn));
+    if (diagOn) { buildDiagnostics(); }
+  }
+  document.getElementById("tab-endpoints").addEventListener("click", () => { history.replaceState(null, "", "#endpoints"); showTab("endpoints"); });
+  document.getElementById("tab-diagnostics").addEventListener("click", () => { history.replaceState(null, "", "#diagnostics"); showTab("diagnostics"); });
+  window.addEventListener("hashchange", () => showTab(location.hash === "#diagnostics" ? "diagnostics" : "endpoints"));
+
   // Initial render
   renderRiskDonut();
   renderDimensionsChart();
   renderAllBarCharts();
   renderRemediationSection();
   renderTable();
+  showTab(location.hash === "#diagnostics" ? "diagnostics" : "endpoints");
 })();
 </script>
 </body>
