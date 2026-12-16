@@ -3,7 +3,9 @@ package report
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -151,5 +153,172 @@ func TestPDFCapsListsWithNotesAndRepeatsTableHeader(t *testing.T) {
 	}
 	if n := strings.Count(all, "PQ group result"); n < 5 {
 		t.Errorf("Appendix A header drawn %d times, want it repeated on every page of the table", n)
+	}
+}
+
+// pdfLinkRe matches the inline link annotations fpdf writes into page objects.
+var (
+	pdfLinkRe = regexp.MustCompile(`/Subtype /Link /Rect \[([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+)\] /Border \[0 0 0\] /Dest \[(\d+) 0 R`)
+	pdfPageRe = regexp.MustCompile(`(\d+) 0 obj\n<</Type /Page\n`)
+)
+
+// pdfOutlineDests returns the destination page object of every outline item.
+func pdfOutlineDests(b []byte) []string {
+	var dests []string
+	lines := strings.Split(string(b), "\n")
+	for i, l := range lines {
+		if !strings.HasPrefix(l, "<</Title (") {
+			continue
+		}
+		for j := i + 1; j < len(lines) && j < i+8; j++ {
+			if strings.HasPrefix(lines[j], "/Dest [") {
+				f := strings.Fields(strings.TrimPrefix(lines[j], "/Dest ["))
+				dests = append(dests, f[0])
+				break
+			}
+		}
+	}
+	return dests
+}
+
+func TestPDFContentsListsEveryGroupWithFullWidthLinks(t *testing.T) {
+	rep := pdfSyntheticReport()
+	d, err := buildPDF(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := pdfBytes(t, rep)
+	if len(d.groups) <= 30 {
+		t.Fatalf("fixture has %d groups, want > 30", len(d.groups))
+	}
+	if strings.Contains(strings.Join(d.texts, "\n"), "more remediation groups follow") {
+		t.Error("contents still carries the 'more groups follow' note")
+	}
+	pages := map[string]bool{}
+	for _, m := range pdfPageRe.FindAllSubmatch(b, -1) {
+		pages[string(m[1])] = true
+	}
+	if len(pages) != d.pageCount {
+		t.Fatalf("parsed %d page objects, builder says %d", len(pages), d.pageCount)
+	}
+	tocLinks := 0
+	for _, e := range d.toc {
+		if e.Link {
+			tocLinks++
+		}
+	}
+	if tocLinks != len(d.groups)+7 {
+		t.Errorf("TOC entries = %d, want %d (sections + every group)", tocLinks, len(d.groups)+7)
+	}
+	wide, links := 0, pdfLinkRe.FindAllSubmatch(b, -1)
+	for _, m := range links {
+		if !pages[string(m[5])] {
+			t.Errorf("link destination %s is not a page object", m[5])
+		}
+		x1, _ := strconv.ParseFloat(string(m[1]), 64)
+		y1, _ := strconv.ParseFloat(string(m[2]), 64)
+		x2, _ := strconv.ParseFloat(string(m[3]), 64)
+		y2, _ := strconv.ParseFloat(string(m[4]), 64)
+		w, h := x2-x1, math.Abs(y1-y2)
+		if w >= 300 {
+			wide++
+		} else if w < 30 || h < 8 {
+			t.Errorf("link rect %.1f x %.1f is too small to click", w, h)
+		}
+	}
+	if wide != tocLinks {
+		t.Errorf("full-width TOC links = %d, want %d (one per row)", wide, tocLinks)
+	}
+	dests := pdfOutlineDests(b)
+	if want := 1 + 7 + len(d.groups); len(dests) != want {
+		t.Errorf("outline items = %d, want %d (Contents + sections + groups)", len(dests), want)
+	}
+	for _, p := range dests {
+		if !pages[p] {
+			t.Errorf("outline destination %s is not a page object", p)
+		}
+	}
+}
+
+// pdfIntolerantReport adds the given extra failed groups to every pq_intolerant probe of
+// the synthetic report; extra(i) adds a per-endpoint group when non-empty.
+func pdfIntolerantReport(common []string, extra func(i int) string) model.ScanReport {
+	rep := pdfSyntheticReport()
+	for i := range rep.Endpoints {
+		ep := &rep.Endpoints[i]
+		has := false
+		for _, pr := range ep.Probes {
+			has = has || pr.Status == model.StatusPQIntolerant
+		}
+		if !has {
+			continue
+		}
+		for _, g := range common {
+			ep.Probes = append(ep.Probes, model.ProbeRecord{Stage: "tls_groups", Group: g, Status: model.StatusPQIntolerant, Reason: model.ReasonPQIntolerant})
+		}
+		if g := extra(i); g != "" {
+			ep.Probes = append(ep.Probes, model.ProbeRecord{Stage: "tls_groups", Group: g, Status: model.StatusPQIntolerant, Reason: model.ReasonPQIntolerant})
+		}
+	}
+	return rep
+}
+
+func TestPDFIntolerantStatesCommonGroupsOnceAndListsOnlyDifferences(t *testing.T) {
+	var common []string
+	for i := 0; i < 30; i++ {
+		common = append(common, fmt.Sprintf("commongroup%02d", i))
+	}
+	d, err := buildPDF(pdfIntolerantReport(common, func(int) string { return "" }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(d.texts, "\n")
+	if n := strings.Count(all, "commongroup29"); n != 1 {
+		t.Errorf("last common group printed %d times, want exactly once (full list, no ellipsis)", n)
+	}
+	if strings.Contains(all, "commongroup00 ...") || strings.Contains(all, "\nGroups that failed\n") || strings.Contains(all, "Differs") {
+		t.Error("identical rows still carry a per-row group or differs column")
+	}
+
+	d, err = buildPDF(pdfIntolerantReport(common, func(i int) string {
+		if i == 5 {
+			return "zzextra"
+		}
+		return ""
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	all = strings.Join(d.texts, "\n")
+	if n := strings.Count(all, "zzextra"); n != 1 {
+		t.Errorf("differing group printed %d times, want once (in the one differing row)", n)
+	}
+	if n := strings.Count(all, "commongroup29"); n != 1 {
+		t.Errorf("common group printed %d times, want once", n)
+	}
+	if !strings.Contains(all, "Differs") {
+		t.Error("no Differs column for the differing row")
+	}
+}
+
+func TestPDFTopFindingsWrapsLongFixText(t *testing.T) {
+	rep := pdfSyntheticReport()
+	long := strings.Repeat("Enable the hybrid X25519MLKEM768 key exchange and disable legacy groups. ", 4) + "ENDMARK"
+	n := len(rep.Endpoints) - 1
+	rep.Endpoints[n].Target.SNI = "aaa-top.example.org"
+	rep.Endpoints[n].Grade.Risk.Score = 100
+	rep.Endpoints[n].Remediation = &model.RemediationPlan{Priority: "P0-Critical", Platform: "Nginx", Ownership: "self-managed", Summary: long}
+	d, err := buildPDF(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := strings.Join(d.texts, "\n")
+	if !strings.Contains(all, "ENDMARK") {
+		t.Error("Fix text was cut before its end")
+	}
+	for _, s := range d.texts {
+		if strings.HasPrefix(s, "Fix: Nginx") && strings.HasSuffix(s, "...") {
+			t.Errorf("Fix line ellipsized: %q", s)
+		}
 	}
 }

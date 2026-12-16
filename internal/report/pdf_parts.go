@@ -59,7 +59,13 @@ func (d *pdfDoc) topFindings() {
 		rep := s.rep
 		d.font("", 8)
 		sum := d.wrap(formatRiskSummary(rep), pdfContentW-18, 2)
-		h := 17 + float64(len(sum))*10 + 16
+		fix := "Fix: no remediation plan recorded"
+		if r := rep.Remediation; r != nil {
+			fix = fmt.Sprintf("Fix: %s (%s): %s", r.Platform, r.Priority, r.Summary)
+		}
+		d.font("", 7.5)
+		fixLines := d.wrap(fix, pdfContentW-18, 3)
+		h := 17 + float64(len(sum))*10 + float64(len(fixLines))*9.5 + 8
 		d.ensure(h)
 		y := d.y
 		d.fill(riskColor(riskOf(rep)))
@@ -78,13 +84,12 @@ func (d *pdfDoc) topFindings() {
 			d.text(pdfMargin+10, ty, pdfContentW-18, 10, l, "L")
 			ty += 10
 		}
-		fix := "Fix: no remediation plan recorded"
-		if r := rep.Remediation; r != nil {
-			fix = fmt.Sprintf("Fix: %s (%s): %s", r.Platform, r.Priority, r.Summary)
-		}
 		d.font("", 7.5)
 		d.ink(colMuted)
-		d.text(pdfMargin+10, ty+1, pdfContentW-18, 10, fix, "L")
+		for _, l := range fixLines {
+			d.text(pdfMargin+10, ty+1, pdfContentW-18, 9.5, l, "L")
+			ty += 9.5
+		}
 		d.pen(colLine)
 		d.p.Line(pdfMargin, y+h-3, pdfPageW-pdfMargin, y+h-3)
 		d.y += h
@@ -119,7 +124,7 @@ func (d *pdfDoc) remediation() {
 		d.y += 22
 		d.font("", 8.5)
 		d.ink(colInk)
-		d.para(pdfMargin+4, pdfContentW-8, 11, g.Summary, 4)
+		d.para(pdfMargin+4, pdfContentW-8, 11, g.Summary, 8)
 		d.font("", 8)
 		for k, step := range g.Steps {
 			if k == pdfStepsCap {
@@ -130,18 +135,18 @@ func (d *pdfDoc) remediation() {
 				break
 			}
 			d.ink(colInk)
-			d.para(pdfMargin+10, pdfContentW-14, 10.5, fmt.Sprintf("%d. %s", k+1, step), 3)
+			d.para(pdfMargin+10, pdfContentW-14, 10.5, fmt.Sprintf("%d. %s", k+1, step), 8)
 		}
 		d.font("", 8)
 		d.ink(colMuted)
 		for _, vc := range g.VendorContacts {
-			d.para(pdfMargin+4, pdfContentW-8, 10.5, "Contact vendor: "+vc, 3)
+			d.para(pdfMargin+4, pdfContentW-8, 10.5, "Contact vendor: "+vc, 6)
 		}
 		for k, n := range g.CANotes {
 			if k == 3 {
 				break
 			}
-			d.para(pdfMargin+4, pdfContentW-8, 10.5, "CA PQC readiness: "+n, 3)
+			d.para(pdfMargin+4, pdfContentW-8, 10.5, "CA PQC readiness: "+n, 6)
 		}
 		d.y += 8
 	}
@@ -239,7 +244,10 @@ func (d *pdfDoc) diagnostics() {
 	}
 
 	// pq_intolerant probe targets: every one is listed.
-	type intol struct{ label, provider, groups string }
+	type intol struct {
+		label, provider string
+		groups          []string // sorted failed groups
+	}
 	var list []intol
 	for _, s := range d.services {
 		for _, tg := range s.targets {
@@ -257,7 +265,7 @@ func (d *pdfDoc) diagnostics() {
 				ip = tg.Target.Host
 			}
 			sort.Strings(gs)
-			list = append(list, intol{serviceLabel(s) + " @ " + ip, orDash(model.CanonicalCloudProvider(tg.CloudProvider)), strings.Join(gs, ", ")})
+			list = append(list, intol{serviceLabel(s) + " @ " + ip, orDash(model.CanonicalCloudProvider(tg.CloudProvider)), gs})
 		}
 	}
 	d.ensure(110)
@@ -266,10 +274,62 @@ func (d *pdfDoc) diagnostics() {
 		d.note("None. No probe target broke the handshake when a post-quantum group was offered.")
 	} else {
 		d.note("These servers closed or reset the connection when a post-quantum key-exchange group was offered, so clients that offer one by default may fail to connect.")
-		pt := d.newTable([]pdfCol{{"Probe target", 215, "L", 0}, {"Provider", 70, "L", 0}, {"Groups that failed", pdfContentW - 285, "L", 0}})
+		// The most frequent failed-group set is stated once; rows show only how they differ.
+		freq := map[string]int{}
+		for _, r := range list {
+			freq[strings.Join(r.groups, "\x00")]++
+		}
+		commonKey, best := "", 0
+		for k, n := range freq {
+			if n > best || (n == best && k < commonKey) {
+				commonKey, best = k, n
+			}
+		}
+		common := strings.Split(commonKey, "\x00")
+		inCommon := map[string]bool{}
+		for _, g := range common {
+			inCommon[g] = true
+		}
+		d.font("", 8)
+		d.ink(colMuted)
+		d.para(pdfMargin, pdfContentW, 11, fmt.Sprintf("Groups that failed on %d of %d probe targets: %s.", best, len(list), strings.Join(common, ", ")), 40)
+		d.y += 3
+		differs := func(r intol) string {
+			have := map[string]bool{}
+			var add, lack []string
+			for _, g := range r.groups {
+				have[g] = true
+				if !inCommon[g] {
+					add = append(add, g)
+				}
+			}
+			for _, g := range common {
+				if !have[g] {
+					lack = append(lack, g)
+				}
+			}
+			var parts []string
+			if len(add) > 0 {
+				parts = append(parts, "adds "+strings.Join(add, ", "))
+			}
+			if len(lack) > 0 {
+				parts = append(parts, "lacks "+strings.Join(lack, ", "))
+			}
+			return strings.Join(parts, "; ")
+		}
+		anyDiff := best < len(list)
+		cols := []pdfCol{{"Probe target", pdfContentW - 70, "L", 2}, {"Provider", 70, "L", 0}}
+		if anyDiff {
+			cols = []pdfCol{{"Probe target", 215, "L", 2}, {"Provider", 70, "L", 0}, {"Differs from the common groups", pdfContentW - 285, "L", 3}}
+		}
+		pt := d.newTable(cols)
 		shown := min(len(list), pdfIntolerantCap)
 		for _, r := range list[:shown] {
-			pt.row(pdfCell{S: r.label}, pdfCell{S: r.provider}, pdfCell{S: r.groups})
+			if anyDiff {
+				pt.row(pdfCell{S: r.label}, pdfCell{S: r.provider}, pdfCell{S: differs(r)})
+			} else {
+				pt.row(pdfCell{S: r.label}, pdfCell{S: r.provider})
+			}
 		}
 		d.more(shown, len(list), "probe targets")
 	}
@@ -286,7 +346,7 @@ func (d *pdfDoc) diagnostics() {
 	if len(ng) == 0 {
 		return
 	}
-	nt := d.newTable([]pdfCol{{"Service", 165, "L", 0}, {"Class", 66, "L", 0}, {"Reason", 140, "L", 0}, {"Diagnostic", pdfContentW - 371, "L", 0}})
+	nt := d.newTable([]pdfCol{{"Service", 165, "L", 0}, {"Class", 66, "L", 0}, {"Reason", 140, "L", 2}, {"Diagnostic", pdfContentW - 371, "L", 4}})
 	ngShown := min(len(ng), pdfNonGradedCap)
 	for _, s := range ng[:ngShown] {
 		diag := "-"

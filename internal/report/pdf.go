@@ -37,7 +37,6 @@ const (
 	pdfNonGradedCap   = 300
 	pdfAppendixACap   = 1500
 	pdfInventoryTop   = 8
-	pdfTOCGroupsCap   = 30
 )
 
 // Palette shared with the HTML report (indigo accent, slate text).
@@ -438,7 +437,7 @@ func (d *pdfDoc) tocPlan() []tocEntry {
 		{"rem", "Remediation plan", 0, true},
 	}
 	for i, g := range d.groups {
-		plan = append(plan, tocEntry{"rem" + strconv.Itoa(i), fmt.Sprintf("[%s] %s (%s, %d)", g.Priority, g.Platform, formatOwnershipLabel(g.Ownership), g.Count), 1, i < pdfTOCGroupsCap})
+		plan = append(plan, tocEntry{"rem" + strconv.Itoa(i), fmt.Sprintf("[%s] %s (%s, %d)", g.Priority, g.Platform, formatOwnershipLabel(g.Ownership), g.Count), 1, true})
 	}
 	return append(plan,
 		tocEntry{"inv", "Inventory", 0, true},
@@ -461,7 +460,8 @@ func (d *pdfDoc) footer() {
 	d.text(pdfPageW/2-60, pdfPageH-31, 120, 10, fmt.Sprintf("Page %d of %d", n, total), "C")
 	d.ink(colAccent)
 	d.p.SetXY(pdfPageW-pdfMargin-60, pdfPageH-31)
-	d.p.CellFormat(60, 10, "Contents", "", 0, "R", false, d.tocLink, "")
+	d.p.CellFormat(60, 10, "Contents", "", 0, "R", false, 0, "")
+	d.p.Link(pdfPageW-pdfMargin-60, pdfPageH-31, 60, 10, d.tocLink)
 	d.rec("Contents")
 }
 
@@ -671,7 +671,12 @@ func (d *pdfDoc) contents() {
 		if !e.Link {
 			continue
 		}
-		d.ensure(16)
+		if d.ensure(16) {
+			d.font("B", 11)
+			d.ink(colMuted)
+			d.text(pdfMargin, d.y, pdfContentW, 15, "Contents (continued)", "L")
+			d.y += 20
+		}
 		x := pdfMargin + float64(e.Level)*18
 		style, size := "B", 10.0
 		if e.Level > 0 {
@@ -686,15 +691,13 @@ func (d *pdfDoc) contents() {
 		title := d.fit(e.Title, pdfContentW-(x-pdfMargin)-40)
 		d.rec(title)
 		d.p.SetXY(x, d.y)
-		d.p.CellFormat(pdfContentW-(x-pdfMargin)-40, 14, title, "", 0, "L", false, d.links[e.Key], "")
+		d.p.CellFormat(pdfContentW-(x-pdfMargin)-40, 14, title, "", 0, "L", false, 0, "")
 		d.p.SetXY(pdfPageW-pdfMargin-40, d.y)
-		d.p.CellFormat(40, 14, pg, "", 0, "R", false, d.links[e.Key], "")
+		d.p.CellFormat(40, 14, pg, "", 0, "R", false, 0, "")
 		d.rec(pg)
+		// One link per row, margin to margin, so the whole line is clickable.
+		d.p.Link(pdfMargin, d.y, pdfContentW, 14, d.links[e.Key])
 		d.y += 15
-	}
-	if n := len(d.groups) - pdfTOCGroupsCap; n > 0 {
-		d.y += 4
-		d.note(fmt.Sprintf("%d more remediation groups follow in the Remediation plan; all groups are in the PDF outline (bookmarks).", n))
 	}
 }
 
