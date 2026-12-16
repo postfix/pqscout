@@ -53,7 +53,7 @@ func (d *pdfDoc) topFindings() {
 		d.note("No service has a critical or high risk rating.")
 		return
 	}
-	d.note("Services rated critical or high, worst first. The risk and fix shown are those of the service's worst probe target. Remediation groups are described in the next section.")
+	d.note("Services rated critical or high, worst first. The risk and fix shown are those of the service's worst IP address. Remediation groups are described in the next section.")
 	shown := min(len(list), pdfTopFindingsCap)
 	for _, s := range list[:shown] {
 		rep := s.rep
@@ -103,10 +103,10 @@ func (d *pdfDoc) remediation() {
 		d.note("No remediation actions were generated.")
 		return
 	}
-	d.note("Probe targets are grouped by platform, ownership and priority; one set of steps fixes every probe target in a group. Counts are probe targets (one IP per service); the service figures elsewhere count each service once.")
+	d.note("Services are grouped by platform, ownership and priority; one set of steps fixes every service in a group. Counts are services.")
 	for i, g := range d.groups {
 		d.ensure(70)
-		title := fmt.Sprintf("[%s] %s (%s, %d probe targets)", g.Priority, g.Platform, formatOwnershipLabel(g.Ownership), g.Count)
+		title := fmt.Sprintf("[%s] %s (%s, %s)", g.Priority, g.Platform, formatOwnershipLabel(g.Ownership), servicesN(g.Count))
 		d.mark("rem"+strconv.Itoa(i), title, 1)
 		d.fill(colTile)
 		d.p.RoundedRect(pdfMargin, d.y, pdfContentW, 17, 4, "1234", "F")
@@ -116,9 +116,9 @@ func (d *pdfDoc) remediation() {
 		d.text(pdfMargin+78, d.y+2, pdfContentW-78-150, 13, g.Platform, "L")
 		d.font("", 7.5)
 		d.ink(colMuted)
-		unit := "probe targets"
+		unit := "services"
 		if g.Count == 1 {
-			unit = "probe target"
+			unit = "service"
 		}
 		d.text(pdfPageW-pdfMargin-150, d.y+3, 145, 11, fmt.Sprintf("%s | %d %s", formatOwnershipLabel(g.Ownership), g.Count, unit), "R")
 		d.y += 22
@@ -189,7 +189,7 @@ func (d *pdfDoc) bars(title string, counts map[string]int, base int, color strin
 
 func (d *pdfDoc) inventory() {
 	d.section("inv", "Inventory")
-	d.note("Counts are services (name + port + protocol) with at least one probe target reporting the item; a service with several IPs counts once per item. The percentage is the share of the services that report any item of that kind. Cloud / CDN provider labels are merged to one canonical name.")
+	d.note("Counts are services (name + port + protocol) reporting the item on at least one IP address; a service with several IP addresses counts once per item. The percentage is the share of the services that report any item of that kind. Cloud / CDN provider labels are merged to one canonical name.")
 	ca, caN := serviceCounts(d.services, func(e model.EndpointResult) []string {
 		if e.TLS != nil {
 			return one(e.TLS.CAIssuer)
@@ -246,35 +246,49 @@ func (d *pdfDoc) diagnostics() {
 		d.note("Services behind a CDN or cloud edge: the " + edgeNote + ". Rejected or silently dropped offers show what the edge accepts, which may differ from the origin server.")
 	}
 
-	// pq_intolerant probe targets: every one is listed.
+	// pq_intolerant services: every one is listed with the IP addresses that failed.
 	type intol struct {
 		label, provider string
-		groups          []string // sorted failed groups
+		groups          []string // sorted failed groups (union over the IP addresses)
 	}
 	var list []intol
 	for _, s := range d.services {
+		set, ips, prov := map[string]bool{}, []string{}, ""
 		for _, tg := range s.targets {
-			var gs []string
+			hit := false
 			for _, p := range tg.Probes {
 				if p.Status == model.StatusPQIntolerant {
-					gs = append(gs, orDash(p.Group))
+					set[orDash(p.Group)] = true
+					hit = true
 				}
 			}
-			if len(gs) == 0 {
+			if !hit {
 				continue
 			}
 			ip := tg.ResolvedIP
 			if ip == "" {
 				ip = tg.Target.Host
 			}
-			sort.Strings(gs)
-			list = append(list, intol{serviceLabel(s) + " @ " + ip, orDash(model.CanonicalCloudProvider(tg.CloudProvider)), gs})
+			ips = append(ips, ip)
+			if prov == "" {
+				prov = orDash(model.CanonicalCloudProvider(tg.CloudProvider))
+			}
 		}
+		if len(set) == 0 {
+			continue
+		}
+		var gs []string
+		for g := range set {
+			gs = append(gs, g)
+		}
+		sort.Strings(gs)
+		sort.Strings(ips)
+		list = append(list, intol{serviceLabel(s) + " @ " + strings.Join(ips, ", "), prov, gs})
 	}
 	d.ensure(110)
-	d.h2(fmt.Sprintf("Probe targets that fail when offered post-quantum groups (pq_intolerant): %d", len(list)))
+	d.h2(fmt.Sprintf("Services that fail when offered post-quantum groups (pq_intolerant): %d", len(list)))
 	if len(list) == 0 {
-		d.note("None. No probe target broke the handshake when a post-quantum group was offered.")
+		d.note("None. No service broke the handshake when a post-quantum group was offered.")
 	} else {
 		d.note("These servers closed or reset the connection when a post-quantum key-exchange group was offered, so clients that offer one by default may fail to connect.")
 		// The most frequent failed-group set is stated once; rows show only how they differ.
@@ -295,7 +309,7 @@ func (d *pdfDoc) diagnostics() {
 		}
 		d.font("", 8)
 		d.ink(colMuted)
-		d.para(pdfMargin, pdfContentW, 11, fmt.Sprintf("Groups that failed on %d of %d probe targets: %s.", best, len(list), strings.Join(common, ", ")), 40)
+		d.para(pdfMargin, pdfContentW, 11, fmt.Sprintf("Groups that failed on %d of %d services: %s.", best, len(list), strings.Join(common, ", ")), 40)
 		d.y += 3
 		differs := func(r intol) string {
 			have := map[string]bool{}
@@ -321,9 +335,9 @@ func (d *pdfDoc) diagnostics() {
 			return strings.Join(parts, "; ")
 		}
 		anyDiff := best < len(list)
-		cols := []pdfCol{{"Probe target", pdfContentW - 70, "L", 2}, {"Provider", 70, "L", 0}}
+		cols := []pdfCol{{"Service @ IP addresses", pdfContentW - 70, "L", 2}, {"Provider", 70, "L", 0}}
 		if anyDiff {
-			cols = []pdfCol{{"Probe target", 215, "L", 2}, {"Provider", 70, "L", 0}, {"Differs from the common groups", pdfContentW - 285, "L", 3}}
+			cols = []pdfCol{{"Service @ IP addresses", 215, "L", 2}, {"Provider", 70, "L", 0}, {"Differs from the common groups", pdfContentW - 285, "L", 3}}
 		}
 		pt := d.newTable(cols)
 		shown := min(len(list), pdfIntolerantCap)
@@ -334,7 +348,7 @@ func (d *pdfDoc) diagnostics() {
 				pt.row(pdfCell{S: r.label}, pdfCell{S: r.provider})
 			}
 		}
-		d.more(shown, len(list), "probe targets")
+		d.more(shown, len(list), "services")
 	}
 
 	// Non-graded services appendix.
@@ -395,12 +409,12 @@ func (d *pdfDoc) appendixB() {
 		d.para(pdfMargin, pdfContentW, 11.5, body, 12)
 		d.y += 7
 	}
-	block("Units", "An endpoint is a DNS name. A service is a name plus port plus protocol. A probe target is one IP address probed for a service (a name served from several IPs has several probe targets). The JSON report lists probe targets.")
+	block("Units", "An endpoint is a DNS name. A service is a name plus port plus protocol. Every figure in this report counts services; a service served from several IP addresses is graded by its worst IP address. The JSON report keeps the per-IP records.")
 	for _, c := range pdfClassOrder {
 		block("Class: "+string(c), classMeaning[c])
 	}
 	block("How to read n/a, partial and unconfirmed", "n/a means the service answered but could not be graded (it speaks something else, or it rejected the handshake); it is not a pass. partial means the scan was cut short, so the grade covers only what was collected and may understate the risk. unconfirmed applies to UDP services (IKE, OpenVPN, QUIC, DTLS) that sent no reply: silence is inconclusive and the service may not exist. None of these three counts as PQC-ready.")
 	block("Retries and timeout escalation", "A failing probe is retried with growing timeouts (the base timeout, then twice and four times that), always within the per-target time cap. A probe that recovers is recorded as ok with the retry count. When a CDN edge silently drops an unsupported key-exchange offer, the scanner confirms with a classical control handshake and records the offer as rejected (silent_drop) instead of cutting the scan. Only after the last step fails is a service reported partial.")
 	block("Result describes the edge, not the origin", "For services behind a CDN or cloud edge the scan sees the edge's TLS configuration. The origin server behind it may behave differently, and the absence of a provider label does not prove there is no CDN or WAF.")
-	block("Risk and compliance dimensions", "Risk levels (critical, high, medium, low) summarise the findings of a probe target. KEX / HNDL checks for a post-quantum key exchange that protects recorded traffic against harvest-now-decrypt-later attacks. Auth lifetime checks how long classical certificate signatures stay trusted. Classical hygiene checks protocol versions, cipher suites and certificate hygiene.")
+	block("Risk and compliance dimensions", "Risk levels (critical, high, medium, low) summarise the findings of a service (its worst IP address). KEX / HNDL checks for a post-quantum key exchange that protects recorded traffic against harvest-now-decrypt-later attacks. Auth lifetime checks how long classical certificate signatures stay trusted. Classical hygiene checks protocol versions, cipher suites and certificate hygiene.")
 }

@@ -303,7 +303,7 @@ func TestSite_DiagnosticsPageOneHasGroupedCountsAndOnlyNonGraded(t *testing.T) {
 		t.Errorf("diagnostic rows = %d, want %d non-graded services", rows, nonGraded)
 	}
 	p1 := files["diagnostics-001.html"]
-	for _, w := range []string{"result describes the edge, not the origin", "<details>", "tls_groups", "Probe targets by class"} {
+	for _, w := range []string{"result describes the edge, not the origin", "<details>", "tls_groups", "Services by class"} {
 		if !strings.Contains(p1, w) {
 			t.Errorf("diagnostics-001 lacks %q", w)
 		}
@@ -374,8 +374,8 @@ func TestSite_IndexOverviewContent(t *testing.T) {
 	files := builtSite(t)
 	idx := files["index.html"]
 	for _, w := range []string{
-		"Endpoints (DNS names): 3000", "Services (name+port+protocol): 10000", "Probe targets (IP+port+transport per service): Total=30000",
-		`class="kpi-card"`, `class="donut-svg"`, ">Probe targets</text>", "probe targets: KEX / HNDL pass",
+		"Endpoints (DNS names): 3000", "Services (name+port+protocol): 10000",
+		`class="kpi-card"`, `class="donut-svg"`, ">Graded services</text>", "services: KEX / HNDL pass",
 		"Services by class", `data-group="errored|port_closed"`, "CA issuers", "Cloud / CDN providers", "Servers", "Test CA", "Cloudflare",
 		"KEX / HNDL", "Auth Lifetime", "Classical Hygiene",
 	} {

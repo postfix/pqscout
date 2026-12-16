@@ -192,6 +192,24 @@ type Summary struct {
 	CAIssuers         map[string]int      `json:"ca_issuers,omitempty"`
 	CloudProviders    map[string]int      `json:"cloud_providers,omitempty"`
 	Servers           map[string]int      `json:"servers,omitempty"`
+
+	// Service-level figures (additive keys; the keys above keep their legacy
+	// probe-target meaning). A service counts once: its risk and each dimension status
+	// are the worst among its graded probe targets; only class=graded services count.
+	ServicesGraded   int                `json:"services_graded,omitempty"`
+	ServicesPQCReady int                `json:"services_pqc_ready,omitempty"` // worst KEX / HNDL status is pass
+	ServiceRisk      map[RiskLevel]int  `json:"service_risk,omitempty"`
+	ServiceDims      *ServiceDimensions `json:"service_dimensions,omitempty"`
+	ServiceCAs       map[string]int     `json:"service_ca_issuers,omitempty"` // distinct services reporting the issuer
+	ServiceProviders map[string]int     `json:"service_cloud_providers,omitempty"`
+	ServiceServers   map[string]int     `json:"service_servers,omitempty"`
+}
+
+// ServiceDimensions is the per-dimension status count over graded services.
+type ServiceDimensions struct {
+	KEXHNDL          map[GradeStatus]int `json:"kex_hndl"`
+	AuthLifetime     map[GradeStatus]int `json:"auth_lifetime"`
+	ClassicalHygiene map[GradeStatus]int `json:"classical_hygiene"`
 }
 
 type ScanReport struct {

@@ -109,18 +109,18 @@ func WriteTable(w io.Writer, report model.ScanReport) error {
 			return err
 		}
 	}
-	if cas := sortedCounts(summary.CAIssuers); len(cas) > 0 {
-		if _, err := fmt.Fprintf(w, "CA Issuers: %s\n", formatInlineCounts(cas)); err != nil {
+	if cas := sortedCounts(summary.ServiceCAs); len(cas) > 0 {
+		if _, err := fmt.Fprintf(w, "CA Issuers (services): %s\n", formatInlineCounts(cas)); err != nil {
 			return err
 		}
 	}
-	if provs := sortedCounts(summary.CloudProviders); len(provs) > 0 {
-		if _, err := fmt.Fprintf(w, "Cloud / CDN: %s\n", formatInlineCounts(provs)); err != nil {
+	if provs := sortedCounts(summary.ServiceProviders); len(provs) > 0 {
+		if _, err := fmt.Fprintf(w, "Cloud / CDN (services): %s\n", formatInlineCounts(provs)); err != nil {
 			return err
 		}
 	}
-	if srvs := sortedCounts(summary.Servers); len(srvs) > 0 {
-		if _, err := fmt.Fprintf(w, "Servers: %s\n", formatInlineCounts(srvs)); err != nil {
+	if srvs := sortedCounts(summary.ServiceServers); len(srvs) > 0 {
+		if _, err := fmt.Fprintf(w, "Servers (services): %s\n", formatInlineCounts(srvs)); err != nil {
 			return err
 		}
 	}
@@ -176,38 +176,39 @@ func WriteMarkdown(w io.Writer, report model.ScanReport) error {
 	}
 	b.WriteString("\n")
 
-	b.WriteString("## Risk Summary\n\n")
+	b.WriteString("## Risk Summary (graded services)\n\n")
 	b.WriteString("| Critical | High | Medium | Low | Unknown |\n")
 	b.WriteString("| ---: | ---: | ---: | ---: | ---: |\n")
 	fmt.Fprintf(&b, "| %d | %d | %d | %d | %d |\n",
-		summary.Risk[model.RiskCritical],
-		summary.Risk[model.RiskHigh],
-		summary.Risk[model.RiskMedium],
-		summary.Risk[model.RiskLow],
-		summary.Risk[model.RiskUnknown],
+		summary.ServiceRisk[model.RiskCritical],
+		summary.ServiceRisk[model.RiskHigh],
+		summary.ServiceRisk[model.RiskMedium],
+		summary.ServiceRisk[model.RiskLow],
+		summary.ServiceRisk[model.RiskUnknown],
 	)
+	fmt.Fprintf(&b, "\n%d graded services of %d; PQC-ready (KEX/HNDL pass)=%d.\n", summary.ServicesGraded, summary.Services, summary.ServicesPQCReady)
 
-	if cas := sortedCounts(summary.CAIssuers); len(cas) > 0 {
+	if cas := sortedCounts(summary.ServiceCAs); len(cas) > 0 {
 		b.WriteString("\n## CA Issuers\n\n")
-		b.WriteString("| CA Issuer | Endpoints |\n")
+		b.WriteString("| CA Issuer | Services |\n")
 		b.WriteString("| --- | ---: |\n")
 		for _, c := range cas {
 			fmt.Fprintf(&b, "| %s | %d |\n", sanitizeCell(c.Name, true), c.Count)
 		}
 	}
 
-	if provs := sortedCounts(summary.CloudProviders); len(provs) > 0 {
+	if provs := sortedCounts(summary.ServiceProviders); len(provs) > 0 {
 		b.WriteString("\n## Cloud / CDN Providers\n\n")
-		b.WriteString("| Provider | Endpoints |\n")
+		b.WriteString("| Provider | Services |\n")
 		b.WriteString("| --- | ---: |\n")
 		for _, p := range provs {
 			fmt.Fprintf(&b, "| %s | %d |\n", sanitizeCell(p.Name, true), p.Count)
 		}
 	}
 
-	if srvs := sortedCounts(summary.Servers); len(srvs) > 0 {
+	if srvs := sortedCounts(summary.ServiceServers); len(srvs) > 0 {
 		b.WriteString("\n## Servers\n\n")
-		b.WriteString("| Server | Endpoints |\n")
+		b.WriteString("| Server | Services |\n")
 		b.WriteString("| --- | ---: |\n")
 		for _, s := range srvs {
 			fmt.Fprintf(&b, "| %s | %d |\n", sanitizeCell(s.Name, true), s.Count)
@@ -233,9 +234,9 @@ func WriteMarkdown(w io.Writer, report model.ScanReport) error {
 	if groups := groupRemediations(report.Endpoints); len(groups) > 0 {
 		b.WriteString("\n## Remediation Action Plan\n")
 		for _, g := range groups {
-			epLabel := "endpoints"
+			epLabel := "services"
 			if g.Count == 1 {
-				epLabel = "endpoint"
+				epLabel = "service"
 			}
 			fmt.Fprintf(&b, "\n### [%s] %s (%s — %d %s)\n\n",
 				sanitizeCell(g.Priority, false),
@@ -282,7 +283,7 @@ type remediationGroup struct {
 	Platform       string
 	Ownership      string
 	Priority       string
-	Count          int
+	Count          int // distinct services in the group
 	Summary        string
 	Steps          []string
 	VendorContacts []string
@@ -291,6 +292,7 @@ type remediationGroup struct {
 
 func groupRemediations(endpoints []model.EndpointResult) []remediationGroup {
 	byKey := make(map[remediationGroupKey]*remediationGroup)
+	svcSeen := make(map[remediationGroupKey]map[string]bool)
 	var order []remediationGroupKey
 
 	appendUnique := func(dst []string, val string) []string {
@@ -325,9 +327,13 @@ func groupRemediations(endpoints []model.EndpointResult) []remediationGroup {
 				Summary:   strings.TrimSpace(r.Summary),
 			}
 			byKey[key] = g
+			svcSeen[key] = map[string]bool{}
 			order = append(order, key)
 		}
-		g.Count++
+		if sk := model.ServiceKey(ep.Target); !svcSeen[key][sk] {
+			svcSeen[key][sk] = true
+			g.Count++
+		}
 		if g.Summary == "" && strings.TrimSpace(r.Summary) != "" {
 			g.Summary = strings.TrimSpace(r.Summary)
 		}
@@ -403,6 +409,10 @@ func summaryOf(r model.ScanReport) model.Summary {
 		if keep > 0 {
 			s.NamesReachable = keep
 		}
+	}
+	if len(r.Endpoints) > 0 {
+		services, _ := buildSiteModel(r.Endpoints)
+		applyServiceStats(&s, services)
 	}
 	return s
 }

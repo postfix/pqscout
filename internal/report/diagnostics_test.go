@@ -82,15 +82,19 @@ func TestMainViewShowsOnlyTotalReachableGradeRiskPartialAndErroredWhenPositive(t
 		if re := regexp.MustCompile(`(?i)\b(unreachable|unconfirmed|n/a|errored)=\d`); re.MatchString(head) {
 			t.Errorf("%s main view must not show count %q (errored only when >0):\n%s", name, re.FindString(head), head)
 		}
-		if !strings.Contains(head, "Reachable") || !strings.Contains(head, "Partial") {
-			t.Errorf("%s main view missing Reachable/Partial:\n%s", name, head)
+		if !strings.Contains(out, "Reachable=") {
+			t.Errorf("%s main view missing Reachable:\n%s", name, head)
+		}
+		if strings.Contains(strings.ToLower(head), "probe target") {
+			t.Errorf("%s main view must not name probe targets:\n%s", name, head)
 		}
 	}
-	rep.Summary.Errored = 2
+	// Errored services appear in the services-by-class line (the probe-target Errored=
+	// counter was removed with the probe-target line).
 	tbl.Reset()
 	_ = WriteTable(&tbl, rep)
-	if !strings.Contains(tbl.String(), "Errored=2") {
-		t.Errorf("Errored must be printed when >0:\n%s", tbl.String())
+	if !regexp.MustCompile(`errored=\d`).MatchString(tbl.String()) {
+		t.Errorf("errored service count missing:\n%s", tbl.String())
 	}
 }
 

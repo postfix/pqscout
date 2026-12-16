@@ -47,10 +47,10 @@ func TestServiceLinesInAllFormats(t *testing.T) {
 			continue
 		}
 		for _, want := range []string{
-			"DNS names found=1721 | resolved=1500 | not resolving (not scanned)=221 | endpoints scanned (DNS names with at least one open service)=2 | services (name+port+protocol)=3 | probe targets (one IP per service)=9965 | unique public IPs=423 | IPs with open ports=400",
+			"DNS names found=1721 | resolved=1500 | not resolving (not scanned)=221 | endpoints scanned (DNS names with at least one open service)=2 | services (name+port+protocol)=3 | unique public IPs=423 | IPs with open ports=400",
 			"Endpoints (DNS names): 2 | reachable: 2",
 			"Services (name+port+protocol): 3 | reachable: 2 | graded=1 errored=1 n/a=0 partial=0 unconfirmed=1 unreachable=0",
-			"Probe targets (IP+port+transport per service): Total=4 Reachable=2 |",
+			"Services (name+port+protocol): Total=3 Reachable=2 | Graded=1 |",
 		} {
 			if !strings.Contains(s, want) {
 				t.Errorf("%s missing %q", name, want)
@@ -84,7 +84,7 @@ func TestServiceCountersDerivedWhenAbsent(t *testing.T) {
 
 func TestHTMLKPICardShowsDNSNameCount(t *testing.T) {
 	s := html.UnescapeString(renderAll(t, serviceReport(true))["html"])
-	for _, want := range []string{`label: "Total Endpoints"`, `String(endpointNames)`, `" services | "`, `" probe targets"`} {
+	for _, want := range []string{`label: "Total Endpoints"`, `String(endpointNames)`, `serviceCount + " services"`} {
 		if !strings.Contains(s, want) {
 			t.Errorf("html KPI script missing %s", want)
 		}

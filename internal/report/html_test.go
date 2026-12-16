@@ -372,7 +372,7 @@ func TestWriteHTML_RemediationActionPlanAndDrawer(t *testing.T) {
 		"Self-Managed",
 		"Cloud-Managed",
 		"Vendor-Managed",
-		"affected endpoint",
+		"affected service",
 		"remediationGroup",
 	} {
 		if !strings.Contains(out, want) {

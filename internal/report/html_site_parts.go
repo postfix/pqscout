@@ -98,7 +98,7 @@ func (c *siteCtx) diagnosticsPages(services []*siteService) {
 		var b strings.Builder
 		fmt.Fprintf(&b, "<tr class=\"data-row\" id=\"d%d\" data-class=\"%s\" data-risk=\"%s\"><td class=\"mono\">%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>\n",
 			s.idx+1, esc(string(s.class)), esc(riskClass(s.rep)), esc(serviceLabel(s)), classTag(s.class), esc(diagReason(s)), esc(diag), esc(note))
-		fmt.Fprintf(&b, "<tr class=\"detail-row\"><td colspan=\"5\"><details><summary>%d probe target(s): probes</summary>", len(s.targets))
+		fmt.Fprintf(&b, "<tr class=\"detail-row\"><td colspan=\"5\"><details><summary>%d IP address(es): probes</summary>", len(s.targets))
 		for _, t := range s.targets {
 			ip := t.ResolvedIP
 			if ip == "" {
@@ -117,7 +117,6 @@ func (c *siteCtx) diagnosticsPages(services []*siteService) {
 	var intro strings.Builder
 	intro.WriteString("<h3 class=\"site-sub\">Why services are not graded</h3>")
 	fmt.Fprintf(&intro, "<p class=\"diag-note\">%s</p>", esc(serviceClassLine(sum)))
-	fmt.Fprintf(&intro, "<p class=\"diag-note\">Probe targets by class: %s</p>", esc(strings.TrimPrefix(classCountsLine(sum), "Classes: ")))
 	if edge {
 		fmt.Fprintf(&intro, "<p class=\"diag-note\">CDN / cloud-fronted services: %s.</p>", edgeNote)
 	}
@@ -143,7 +142,7 @@ func remCardHTML(g remediationGroup, idx int) string {
 		lvl = "unknown"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "<article class=\"rem-card\" id=\"r%d\"><div class=\"rem-card-head\"><div class=\"rem-title-group\"><span class=\"risk-badge risk-%s\">%s</span><span class=\"rem-platform\">%s</span><span class=\"ownership-badge %s\">%s</span></div><span class=\"site-count\">%d probe target(s)</span></div>",
+	fmt.Fprintf(&b, "<article class=\"rem-card\" id=\"r%d\"><div class=\"rem-card-head\"><div class=\"rem-title-group\"><span class=\"risk-badge risk-%s\">%s</span><span class=\"rem-platform\">%s</span><span class=\"ownership-badge %s\">%s</span></div><span class=\"site-count\">%d service(s)</span></div>",
 		idx+1, lvl, esc(g.Priority), esc(g.Platform), ownershipClass(g.Ownership), esc(formatOwnershipLabel(g.Ownership)), g.Count)
 	if g.Summary != "" {
 		fmt.Fprintf(&b, "<p class=\"rem-summary\">%s</p>", esc(g.Summary))
@@ -199,7 +198,7 @@ func chartCard(span, title, hint, inner string) string {
 	return fmt.Sprintf("<div class=\"chart-card %s\"><div class=\"chart-header\"><h2 class=\"chart-title\">%s</h2><span class=\"chart-hint\">%s</span></div>%s</div>", span, esc(title), esc(hint), inner)
 }
 
-// donutHTML counts graded probe targets by risk level.
+// donutHTML counts graded services by risk level.
 func donutHTML(risk map[model.RiskLevel]int) string {
 	total := 0
 	for _, l := range riskOrder {
@@ -221,7 +220,7 @@ func donutHTML(risk map[model.RiskLevel]int) string {
 		fmt.Fprintf(&b, "<circle cx=\"100\" cy=\"100\" r=\"72\" fill=\"none\" stroke=\"%s\" stroke-width=\"28\" stroke-dasharray=\"%.3f %.3f\" stroke-dashoffset=\"%.3f\" transform=\"rotate(-90 100 100)\"><title>%s: %d</title></circle>", riskColors[l], seg, circ-seg, -off, l, n)
 		off += seg
 	}
-	fmt.Fprintf(&b, "<text x=\"100\" y=\"98\" text-anchor=\"middle\" font-size=\"28\" font-weight=\"700\" fill=\"#0f172a\">%d</text><text x=\"100\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"#64748b\">Probe targets</text></svg><ul class=\"legend-list\">", total)
+	fmt.Fprintf(&b, "<text x=\"100\" y=\"98\" text-anchor=\"middle\" font-size=\"28\" font-weight=\"700\" fill=\"#0f172a\">%d</text><text x=\"100\" y=\"118\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"600\" fill=\"#64748b\">Graded services</text></svg><ul class=\"legend-list\">", total)
 	for _, l := range riskOrder {
 		pct := 0.0
 		if total > 0 {
@@ -229,11 +228,11 @@ func donutHTML(risk map[model.RiskLevel]int) string {
 		}
 		fmt.Fprintf(&b, "<li><span class=\"legend-btn\"><span class=\"legend-left\"><span class=\"swatch\" style=\"background:%s\"></span><span>%s</span></span><span class=\"legend-val\">%d (%.1f%%)</span></span></li>", riskColors[l], strings.ToUpper(string(l)[:1])+string(l)[1:], risk[l], pct)
 	}
-	b.WriteString("</ul></div><p class=\"diag-note\">Graded probe targets (one IP per service) by risk level.</p>")
+	b.WriteString("</ul></div><p class=\"diag-note\">Graded services by risk level (a service takes its worst IP).</p>")
 	return b.String()
 }
 
-func dimensionsHTML(s model.Summary) string {
+func dimensionsHTML(s model.ServiceDimensions) string {
 	dims := []struct {
 		label string
 		c     map[model.GradeStatus]int
@@ -261,11 +260,11 @@ func dimensionsHTML(s model.Summary) string {
 		}
 		fmt.Fprintf(&b, "<text x=\"462\" y=\"%d\" font-size=\"12\" fill=\"#475569\">%dP / %dW / %dF / %dU</text>", y+15, d.c[model.GradePass], d.c[model.GradeWarn], d.c[model.GradeFail], d.c[model.GradeUnknown])
 	}
-	b.WriteString("</svg><p class=\"diag-note\">Graded probe targets by dimension status (P pass, W warn, F fail, U unknown).</p>")
+	b.WriteString("</svg><p class=\"diag-note\">Graded services by dimension status (P pass, W warn, F fail, U unknown).</p>")
 	return b.String()
 }
 
-// topList is a static top-10 bar list; counts are graded or reached probe targets.
+// topList is a static top-10 bar list; counts are distinct services.
 func topList(counts map[string]int, color, empty string) string {
 	entries := sortedCounts(counts)
 	if len(entries) == 0 {
@@ -276,25 +275,9 @@ func topList(counts map[string]int, color, empty string) string {
 	}
 	var b strings.Builder
 	for _, e := range entries {
-		fmt.Fprintf(&b, "<div class=\"site-hbar\" title=\"%s: %d probe target(s)\"><span class=\"lbl\">%s</span><span class=\"bar\"><i style=\"width:%.1f%%;background:%s\"></i></span><span>%d</span></div>", esc(e.Name), e.Count, esc(e.Name), math.Max(4, float64(e.Count)/float64(entries[0].Count)*100), color, e.Count)
+		fmt.Fprintf(&b, "<div class=\"site-hbar\" title=\"%s: %d service(s)\"><span class=\"lbl\">%s</span><span class=\"bar\"><i style=\"width:%.1f%%;background:%s\"></i></span><span>%d</span></div>", esc(e.Name), e.Count, esc(e.Name), math.Max(4, float64(e.Count)/float64(entries[0].Count)*100), color, e.Count)
 	}
 	return b.String()
-}
-
-// countsOr returns the summary map, or derives it from the probe targets when absent.
-func countsOr(m map[string]int, services []*siteService, f func(model.EndpointResult) string) map[string]int {
-	if len(m) > 0 {
-		return m
-	}
-	out := map[string]int{}
-	for _, s := range services {
-		for _, t := range s.targets {
-			if v := f(t); v != "" {
-				out[v]++
-			}
-		}
-	}
-	return out
 }
 
 func (c *siteCtx) indexBody(services []*siteService, groups []remediationGroup) string {
@@ -309,20 +292,13 @@ func (c *siteCtx) indexBody(services []*siteService, groups []remediationGroup) 
 	}
 	b.WriteString("</section>")
 
-	ca := countsOr(sum.CAIssuers, services, func(e model.EndpointResult) string {
-		if e.TLS != nil {
-			return e.TLS.CAIssuer
-		}
-		return ""
-	})
-	prov := countsOr(sum.CloudProviders, services, func(e model.EndpointResult) string { return model.CanonicalCloudProvider(e.CloudProvider) })
-	srv := countsOr(sum.Servers, services, func(e model.EndpointResult) string { return e.Server })
-	kexPass, total := sum.KEXHNDL[model.GradePass], sum.Total
+	ca, prov, srv := sum.ServiceCAs, sum.ServiceProviders, sum.ServiceServers
+	kexPass, total := sum.ServicesPQCReady, sum.Services
 	pct := 0.0
 	if total > 0 {
 		pct = float64(kexPass) / float64(total) * 100
 	}
-	critHigh := sum.Risk[model.RiskCritical] + sum.Risk[model.RiskHigh]
+	critHigh := sum.ServiceRisk[model.RiskCritical] + sum.ServiceRisk[model.RiskHigh]
 	topOf := func(m map[string]int, none string) string {
 		if e := sortedCounts(m); len(e) > 0 {
 			return fmt.Sprintf("Top: %s (%d)", e[0].Name, e[0].Count)
@@ -340,16 +316,16 @@ func (c *siteCtx) indexBody(services []*siteService, groups []remediationGroup) 
 		critCls = "accent-danger"
 	}
 	b.WriteString("<section class=\"kpi-grid\" aria-label=\"Key Performance Indicators\">")
-	b.WriteString(kpiHTML("Total Endpoints", strconv.Itoa(sum.Names), fmt.Sprintf("%d services | %d probe targets", sum.Services, sum.Total), "accent-indigo"))
-	b.WriteString(kpiHTML("PQC-Ready (KEX Pass %)", fmt.Sprintf("%.1f%%", pct), fmt.Sprintf("%d of %d probe targets: KEX / HNDL pass", kexPass, total), cls(total > 0 && kexPass == total, "accent-good")))
-	b.WriteString(kpiHTML("Critical & High Risk", strconv.Itoa(critHigh), fmt.Sprintf("Critical: %d · High: %d (probe targets)", sum.Risk[model.RiskCritical], sum.Risk[model.RiskHigh]), critCls))
+	b.WriteString(kpiHTML("Total Endpoints", strconv.Itoa(sum.Names), fmt.Sprintf("%d services", sum.Services), "accent-indigo"))
+	b.WriteString(kpiHTML("PQC-Ready (KEX Pass %)", fmt.Sprintf("%.1f%%", pct), fmt.Sprintf("%d of %d services: KEX / HNDL pass", kexPass, total), cls(total > 0 && kexPass == total, "accent-good")))
+	b.WriteString(kpiHTML("Critical & High Risk", strconv.Itoa(critHigh), fmt.Sprintf("Critical: %d · High: %d (services)", sum.ServiceRisk[model.RiskCritical], sum.ServiceRisk[model.RiskHigh]), critCls))
 	b.WriteString(kpiHTML("Unique CA Issuers", strconv.Itoa(len(ca)), topOf(ca, "No TLS CA issuers"), ""))
 	b.WriteString(kpiHTML("Unique Cloud / CDN Providers", strconv.Itoa(len(prov)), topOf(prov, "No providers detected"), ""))
 	b.WriteString("</section>")
 
 	b.WriteString("<section class=\"charts-grid\" aria-label=\"Executive Charts\">")
-	b.WriteString(chartCard("span-5", "Risk Distribution", "", donutHTML(sum.Risk)))
-	b.WriteString(chartCard("span-7", "PQC Compliance Dimensions", "", dimensionsHTML(sum)))
+	b.WriteString(chartCard("span-5", "Risk Distribution", "", donutHTML(sum.ServiceRisk)))
+	b.WriteString(chartCard("span-7", "PQC Compliance Dimensions", "", dimensionsHTML(serviceDims(sum))))
 	b.WriteString(chartCard("span-4", "CA issuers", "top 10", topList(ca, "#4f46e5", "No TLS CA issuers")))
 	b.WriteString(chartCard("span-4", "Cloud / CDN providers", "top 10", topList(prov, "#0ea5e9", "No providers detected")))
 	b.WriteString(chartCard("span-4", "Servers", "top 10", topList(srv, "#14b8a6", "No server banners")))

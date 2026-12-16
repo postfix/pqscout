@@ -935,8 +935,8 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
       <div class="diag-block" id="diag-summary"></div>
       <div class="toolbar no-print">
         <div class="toolbar-row">
-          <input type="search" id="diag-filter-text" class="search-input" placeholder="Filter probe targets by name, IP, reason or evidence..." aria-label="Filter diagnostics">
-          <select id="diag-filter-class" class="filter-select" aria-label="Filter by probe target class"><option value="">All Classes</option></select>
+          <input type="search" id="diag-filter-text" class="search-input" placeholder="Filter by name, IP, reason or evidence..." aria-label="Filter diagnostics">
+          <select id="diag-filter-class" class="filter-select" aria-label="Filter by class"><option value="">All Classes</option></select>
         </div>
       </div>
       <div class="table-scroll"><table class="diag-table" id="diag-endpoints"></table></div>
@@ -1131,45 +1131,30 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     };
   });
 
-  function deriveCounts(summaryMap, extractor) {
-    if (summaryMap && typeof summaryMap === "object" && Object.keys(summaryMap).length > 0) {
-      return Object.entries(summaryMap)
-        .filter(([k, v]) => k && v > 0)
-        .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0])));
-    }
-    const counts = new Map();
-    for (const r of rows) {
-      const val = extractor(r);
-      if (val && val !== "-") {
-        counts.set(val, (counts.get(val) || 0) + 1);
-      }
-    }
-    return Array.from(counts.entries()).sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0])));
+  function deriveCounts(summaryMap) {
+    return Object.entries(summaryMap || {})
+      .filter(([k, v]) => k && v > 0)
+      .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0])));
   }
 
   const riskCounts = {};
   for (const lvl of RISK_ORDER) {
-    riskCounts[lvl] = (summary.risk && typeof summary.risk[lvl] === "number")
-      ? summary.risk[lvl]
-      : rows.filter(r => r.riskLevel === lvl).length;
+    riskCounts[lvl] = (summary.service_risk && typeof summary.service_risk[lvl] === "number")
+      ? summary.service_risk[lvl]
+      : 0;
   }
 
-  const caCounts = deriveCounts(summary.ca_issuers, r => r.caIssuer);
-  const providerCounts = deriveCounts(summary.cloud_providers, r => r.provider);
-  const serverCounts = deriveCounts(summary.servers, r => r.server);
+  // The unit of every figure is the SERVICE (name+port+protocol); the table rows are IP addresses.
+  const caCounts = deriveCounts(summary.service_ca_issuers);
+  const providerCounts = deriveCounts(summary.service_cloud_providers);
+  const serverCounts = deriveCounts(summary.service_servers);
 
-  const totalEndpoints = typeof summary.total === "number" && summary.total > 0 ? summary.total : rows.length;
-  // "Endpoints" in the user's vocabulary are DNS names; probe targets are the IP-level rows.
+  // "Endpoints" in the user's vocabulary are DNS names.
   const endpointNames = typeof summary.names === "number" && summary.names > 0 ? summary.names : new Set(rows.map(r => (r.raw.target && (r.raw.target.sni || r.raw.target.host)) || "")).size;
   const serviceCount = typeof summary.services === "number" ? summary.services : 0;
-  const erroredCount = typeof summary.errored === "number" ? summary.errored : rows.filter(r => r.raw.endpoint_class === "errored").length;
-  const partialCount = typeof summary.partial === "number" ? summary.partial : rows.filter(r => r.raw.endpoint_class === "partial").length;
-  const reachableCount = typeof summary.reachable === "number" ? summary.reachable : rows.filter(r => r.raw.reachability === "reachable" || !r.raw.reachability).length;
-
-  const kexPass = (summary.kex_hndl && typeof summary.kex_hndl.pass === "number")
-    ? summary.kex_hndl.pass
-    : rows.filter(r => r.raw.grade && r.raw.grade.kex_hndl && r.raw.grade.kex_hndl.status === "pass").length;
-  const kexPct = totalEndpoints > 0 ? ((kexPass / totalEndpoints) * 100).toFixed(1) : "0.0";
+  const reachableServices = typeof summary.services_reachable === "number" ? summary.services_reachable : 0;
+  const kexPass = typeof summary.services_pqc_ready === "number" ? summary.services_pqc_ready : 0;
+  const kexPct = serviceCount > 0 ? ((kexPass / serviceCount) * 100).toFixed(1) : "0.0";
   const critHigh = (riskCounts.critical || 0) + (riskCounts.high || 0);
 
   // Render KPI Cards
@@ -1178,20 +1163,20 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     {
       label: "Total Endpoints",
       value: String(endpointNames),
-      sub: serviceCount + " services | " + totalEndpoints + " probe targets",
-      title: "Probe targets - Reachable: " + reachableCount + " · Partial: " + partialCount + (erroredCount > 0 ? " · Errored: " + erroredCount : ""),
+      sub: serviceCount + " services",
+      title: "Services - Reachable: " + reachableServices,
       cls: "accent-indigo"
     },
     {
       label: "PQC-Ready (KEX Pass %)",
       value: kexPct + "%",
-      sub: kexPass + " of " + totalEndpoints + " probe targets: KEX / HNDL pass",
-      cls: totalEndpoints > 0 && kexPass === totalEndpoints ? "accent-good" : "accent-indigo"
+      sub: kexPass + " of " + serviceCount + " services: KEX / HNDL pass",
+      cls: serviceCount > 0 && kexPass === serviceCount ? "accent-good" : "accent-indigo"
     },
     {
       label: "Critical & High Risk",
       value: String(critHigh),
-      sub: "Critical: " + riskCounts.critical + " · High: " + riskCounts.high,
+      sub: "Critical: " + riskCounts.critical + " · High: " + riskCounts.high + " (services)",
       cls: critHigh > 0 ? "accent-danger" : "accent-good"
     },
     {
@@ -1282,7 +1267,7 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     }, String(total)));
     svg.appendChild(svgEl("text", {
       x: cx, y: cy + 18, "text-anchor": "middle", "font-size": "12", "font-weight": "600", fill: "#64748b"
-    }, total === 1 ? "Probe target" : "Probe targets"));
+    }, "Graded services"));
 
     container.appendChild(svg);
 
@@ -1342,13 +1327,7 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
 
     dims.forEach((dim, i) => {
       const y = i * 42 + 8;
-      const counts = (summary[dim.key] && typeof summary[dim.key] === "object")
-        ? summary[dim.key]
-        : rows.reduce((acc, r) => {
-            const st = (r.raw.grade && r.raw.grade[dim.key] && r.raw.grade[dim.key].status) || "unknown";
-            acc[st] = (acc[st] || 0) + 1;
-            return acc;
-          }, { pass: 0, warn: 0, fail: 0, unknown: 0 });
+      const counts = (summary.service_dimensions && summary.service_dimensions[dim.key]) || {};
 
       const dimTotal = STATUS_ORDER.reduce((a, s) => a + (counts[s] || 0), 0);
 
@@ -1706,6 +1685,7 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
           priority: rem.priority || "Info",
           summary: rem.summary || "",
           count: 0,
+          svcSet: new Set(),
           steps: [],
           stepSet: new Set(),
           vendorContacts: [],
@@ -1715,7 +1695,9 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
         };
         byKey.set(key, grp);
       }
-      grp.count += 1;
+      const t = r.raw.target || {};
+      const svcKey = String(t.sni || t.host || "").toLowerCase() + "|" + (t.port || 0) + "|" + (t.protocol || "");
+      if (!grp.svcSet.has(svcKey)) { grp.svcSet.add(svcKey); grp.count += 1; }
       if (!grp.summary && rem.summary) grp.summary = rem.summary;
       if (Array.isArray(rem.steps)) {
         for (const s of rem.steps) {
@@ -1765,7 +1747,7 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
       head.appendChild(titleGroup);
 
       const isActive = filterState.remediationGroup === g.key;
-      const filterLabel = "Filter " + g.count + " affected endpoint" + (g.count === 1 ? "" : "s");
+      const filterLabel = "Filter " + g.count + " affected service" + (g.count === 1 ? "" : "s");
       const filterBtn = el("button", {
         type: "button",
         class: "btn-filter-rem no-print" + (isActive ? " active" : "")
@@ -2093,11 +2075,9 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
 
   function renderDiagSummary() {
     const box = document.getElementById("diag-summary");
-    const classCounts = new Map();
-    for (const ep of endpoints) { classCounts.set(epClass(ep), (classCounts.get(epClass(ep)) || 0) + 1); }
-    const counts = Array.from(classCounts, ([k, v]) => k + "=" + v).join("  ");
-    box.appendChild(el("h2", null, "Why probe targets are not graded"));
-    box.appendChild(el("p", { class: "diag-note" }, "Probe targets by class: " + counts + " (total " + endpoints.length + ")"));
+    const counts = Object.entries(summary.service_classes || {}).map(([k, v]) => k + "=" + v).join("  ");
+    box.appendChild(el("h2", null, "Why services are not graded"));
+    box.appendChild(el("p", { class: "diag-note" }, "Services by class: " + counts + " (total " + serviceCount + ")"));
     if (endpoints.some(ep => ep.cloud_provider)) {
       box.appendChild(el("p", { class: "diag-note" }, "CDN / cloud-fronted endpoints: " + EDGE_NOTE + "."));
     }

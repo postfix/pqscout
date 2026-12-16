@@ -208,10 +208,10 @@ func TestWriteTableAndMarkdown_RiskCAProviderAndSNIFormatting(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Endpoint", "Protocol", "Provider", "Server", "CA Issuer", "Risk", "Risk Summary",
-		"Probe targets (IP+port+transport per service): Total=4 Reachable=4 | Grade (graded probe targets): pass=1 warn=1 fail=1 unknown=0 | Risk (probe targets with data): critical=0 high=1 medium=1 low=1 unknown=1 | Partial=0 | Errored=1",
-		"CA Issuers: DigiCert (1), Let's Encrypt (1)",
-		"Cloud / CDN: AWS (CloudFront) (1), Cloudflare (CDN/WAF) (1)",
-		"Servers: cloudflare (1), nginx/1.24.0 (1)",
+		"Services (name+port+protocol): Total=4 Reachable=4 | Graded=3 | Risk (graded services): critical=0 high=1 medium=1 low=1 unknown=0 | PQC-ready (KEX/HNDL pass)=0",
+		"CA Issuers (services): DigiCert (1), Let's Encrypt (1)",
+		"Cloud / CDN (services): AWS (CloudFront) (1), Cloudflare (CDN/WAF) (1)",
+		"Servers (services): cloudflare (1), nginx/1.24.0 (1)",
 		"[2001:db8::1]:443 (vhost.example.com)",
 		"Cloudflare",
 		"cloudflare",
@@ -367,7 +367,7 @@ func TestWriteMarkdown_RemediationActionPlanGroupingAndSorting(t *testing.T) {
 		"## Remediation Action Plan",
 		"[P0-Critical] Zendesk",
 		"Vendor-Managed",
-		"1 endpoint",
+		"1 service",
 		"Escalate to Zendesk support.",
 		"1. [ ] Open Zendesk security ticket.",
 		"Contact Vendor",
@@ -375,7 +375,7 @@ func TestWriteMarkdown_RemediationActionPlanGroupingAndSorting(t *testing.T) {
 		"CA (Let's Encrypt): Keep ACME automation current.",
 		"[P1-High] Cloudflare (CDN/WAF)",
 		"Cloud-Managed",
-		"2 endpoints",
+		"2 services",
 		"CA (Cloudflare): Monitor edge ML-DSA rollout.",
 		"CA (DigiCert): Automate CertCentral renewal.",
 		"[P1-High] OpenSSH",
@@ -387,7 +387,7 @@ func TestWriteMarkdown_RemediationActionPlanGroupingAndSorting(t *testing.T) {
 		}
 	}
 
-	// Verify sort order: P0-Critical -> P1-High (Cloudflare 2 endpoints before OpenSSH 1 endpoint) -> P3-Low
+	// Verify sort order: P0-Critical -> P1-High (Cloudflare 2 services before OpenSSH 1 service) -> P3-Low
 	idxP0 := strings.Index(out, "[P0-Critical] Zendesk")
 	idxCF := strings.Index(out, "[P1-High] Cloudflare (CDN/WAF)")
 	idxSSH := strings.Index(out, "[P1-High] OpenSSH")
@@ -452,7 +452,7 @@ func TestFunnelShownFirstInAllFormats(t *testing.T) {
 			}
 			continue
 		}
-		for _, want := range []string{"9822", "1751", "8071", "1142", "431", "10153", "not resolving"} {
+		for _, want := range []string{"9822", "1751", "8071", "1142", "431", "not resolving"} {
 			if !strings.Contains(s, want) {
 				t.Errorf("%s missing %q", name, want)
 			}
@@ -489,17 +489,11 @@ func TestNoTruncatedLabelInMainView(t *testing.T) {
 }
 
 func TestMainViewSummaryNamesItsUnitInEveryHumanOutput(t *testing.T) {
-	rep := model.ScanReport{
-		SchemaVersion: model.SchemaVersion,
-		Metadata:      model.ScanMetadata{PolicyName: "nist", PolicyBase: "nist", ToolVersion: "t"},
-		Summary: model.Summary{Total: 4, Reachable: 3, Partial: 1, Errored: 2,
-			Overall: map[model.GradeStatus]int{model.GradePass: 1, model.GradeWarn: 1, model.GradeFail: 1},
-			Risk:    map[model.RiskLevel]int{model.RiskHigh: 2}},
-	}
-	want := "Probe targets (IP+port+transport per service): Total=4 Reachable=3 | Grade (graded probe targets): pass=1 warn=1 fail=1 unknown=0 | Risk (probe targets with data): critical=0 high=2 medium=0 low=0 unknown=0 | Partial=1 | Errored=2"
+	rep := serviceReport(false)
+	want := "Services (name+port+protocol): Total=3 Reachable=2 | Graded=1 | Risk (graded services): critical=0 high=0 medium=0 low=0 unknown=1 | PQC-ready (KEX/HNDL pass)=0"
 	for name, out := range renderAll(t, rep) {
 		if name == "json" {
-			if !strings.Contains(out, `"total": 4`) || !strings.Contains(out, `"reachable": 3`) {
+			if !strings.Contains(out, `"total": 4`) || !strings.Contains(out, `"reachable": 2`) {
 				t.Errorf("json keys summary.total/reachable must stay")
 			}
 			continue
@@ -510,8 +504,11 @@ func TestMainViewSummaryNamesItsUnitInEveryHumanOutput(t *testing.T) {
 		if strings.Contains(out, "Summary: Total=") || strings.Contains(out, "Totals:** Total=") {
 			t.Errorf("%s still prints the ambiguous legacy summary line", name)
 		}
-		if strings.Count(out, "Probe targets") < 1 || strings.Count(out, "Total=4 Reachable=3") != 1 {
-			t.Errorf("%s must print Total/Reachable exactly once", name)
+		if strings.Count(out, "Total=3 Reachable=2") != 1 {
+			t.Errorf("%s must print the services Total/Reachable exactly once", name)
+		}
+		if strings.Contains(strings.ToLower(out), "probe target") {
+			t.Errorf("%s names probe targets", name)
 		}
 	}
 }
@@ -519,22 +516,24 @@ func TestMainViewSummaryNamesItsUnitInEveryHumanOutput(t *testing.T) {
 func TestMergedCloudProviderLabels(t *testing.T) {
 	rep := model.ScanReport{
 		SchemaVersion: model.SchemaVersion,
-		Summary: model.Summary{Total: 2, CloudProviders: map[string]int{
-			"Cloudflare": 3, "Cloudflare (CDN/WAF)": 2, "AWS (EC2)": 1, "AWS (CloudFront)": 4}},
+		Summary: model.Summary{Total: 2},
 		Endpoints: []model.EndpointResult{
-			{Target: model.Target{Host: "1.1.1.1", Port: 443, Protocol: model.ProtocolTLS}, CloudProvider: "Cloudflare"}},
+			{Target: model.Target{Host: "1.1.1.1", Port: 443, Protocol: model.ProtocolTLS}, CloudProvider: "Cloudflare"},
+			{Target: model.Target{Host: "1.1.1.2", Port: 443, Protocol: model.ProtocolTLS}, CloudProvider: "Cloudflare (CDN/WAF)"},
+			{Target: model.Target{Host: "1.1.1.3", Port: 443, Protocol: model.ProtocolTLS}, CloudProvider: "AWS (EC2)"},
+			{Target: model.Target{Host: "1.1.1.4", Port: 443, Protocol: model.ProtocolTLS}, CloudProvider: "AWS (CloudFront)"}},
 	}
 	for name, out := range renderAll(t, rep) {
 		if name == "json" {
 			continue
 		}
-		if strings.Contains(out, "Cloudflare (3)") || strings.Contains(out, "Cloudflare (CDN/WAF) (2)") {
+		if strings.Contains(out, "Cloudflare (1)") || strings.Contains(out, "Cloudflare (CDN/WAF) (1)") {
 			t.Errorf("%s still lists split Cloudflare labels", name)
 		}
-		if name == "table" && !strings.Contains(out, "Cloudflare (CDN/WAF) (5)") || name == "markdown" && !strings.Contains(out, "| Cloudflare (CDN/WAF) | 5 |") {
+		if name == "table" && !strings.Contains(out, "Cloudflare (CDN/WAF) (2)") || name == "markdown" && !strings.Contains(out, "| Cloudflare (CDN/WAF) | 2 |") {
 			t.Errorf("%s missing merged Cloudflare count:\n%s", name, out)
 		}
-		if name == "table" && (!strings.Contains(out, "AWS (EC2) (1)") || !strings.Contains(out, "AWS (CloudFront) (4)")) {
+		if name == "table" && (!strings.Contains(out, "AWS (EC2) (1)") || !strings.Contains(out, "AWS (CloudFront) (1)")) {
 			t.Errorf("%s must keep AWS sub-products distinct", name)
 		}
 	}

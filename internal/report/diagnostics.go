@@ -65,15 +65,8 @@ func diagnosticRows(endpoints []model.EndpointResult) []diagRow {
 	return rows
 }
 
-// classCountsLine reconciles the class counts to the counting identity; these counts
-// appear only in Diagnostics, never in the main view.
-func classCountsLine(s model.Summary) string {
-	return fmt.Sprintf("Classes: graded=%d errored=%d n/a=%d partial=%d unconfirmed=%d unreachable=%d (total=%d, reachable=%d) | Probes: rejected=%d throttled=%d pq_intolerant=%d",
-		s.Graded, s.Errored, s.NA, s.Partial, s.Unconfirmed, s.Unreachable, s.Total, s.Reachable, s.Rejected, s.Throttled, s.PQIntolerant)
-}
-
 func writeTableDiagnostics(w io.Writer, rep model.ScanReport) error {
-	if _, err := fmt.Fprintf(w, "\nDiagnostics\n%s\n", classCountsLine(normalizeSummary(rep.Summary))); err != nil {
+	if _, err := fmt.Fprintf(w, "\nDiagnostics\n%s\n", serviceClassLine(summaryOf(rep))); err != nil {
 		return err
 	}
 	rows := diagnosticRows(rep.Endpoints)
@@ -88,7 +81,7 @@ func writeTableDiagnostics(w io.Writer, rep model.ScanReport) error {
 
 func writeMarkdownDiagnostics(b *strings.Builder, rep model.ScanReport) {
 	b.WriteString("\n## Diagnostics\n\n")
-	fmt.Fprintf(b, "%s\n\n", sanitizeCell(classCountsLine(normalizeSummary(rep.Summary)), true))
+	fmt.Fprintf(b, "%s\n\n", sanitizeCell(serviceClassLine(summaryOf(rep)), true))
 	b.WriteString("| Endpoint | Class | Stage | Group | Status | Reason | Evidence | Note |\n")
 	b.WriteString("| --- | --- | --- | --- | --- | --- | --- | --- |\n")
 	for _, r := range diagnosticRows(rep.Endpoints) {
@@ -102,8 +95,8 @@ func writeMarkdownDiagnostics(b *strings.Builder, rep model.ScanReport) {
 func funnelLines(m model.ScanMetadata, s model.Summary) []string {
 	var out []string
 	if d := m.Discovery; d != nil {
-		out = append(out, fmt.Sprintf("Discovery: DNS names found=%d | resolved=%d | not resolving (not scanned)=%d | endpoints scanned (DNS names with at least one open service)=%d | services (name+port+protocol)=%d | probe targets (one IP per service)=%d | unique public IPs=%d | IPs with open ports=%d",
-			d.DNSNames, d.ResolvedNames, d.UnresolvedNames, s.Names, s.Services, d.Endpoints, d.UniqueIPs, d.IPsWithOpenPorts))
+		out = append(out, fmt.Sprintf("Discovery: DNS names found=%d | resolved=%d | not resolving (not scanned)=%d | endpoints scanned (DNS names with at least one open service)=%d | services (name+port+protocol)=%d | unique public IPs=%d | IPs with open ports=%d",
+			d.DNSNames, d.ResolvedNames, d.UnresolvedNames, s.Names, s.Services, d.UniqueIPs, d.IPsWithOpenPorts))
 	}
 	return append(out,
 		fmt.Sprintf("Endpoints (DNS names): %d | reachable: %d", s.Names, s.NamesReachable),
@@ -113,19 +106,14 @@ func funnelLines(m model.ScanMetadata, s model.Summary) []string {
 		summaryMainLine(s))
 }
 
-// summaryMainLine is the probe-target line of the main view: total, reachable,
-// grade counts (graded probe targets), risk counts (probe targets with data),
-// partial, and errored only when positive. JSON keeps summary.total/reachable.
+// summaryMainLine is the services line of the main view: the one unit of the verdict.
+// A service's risk is the worst among its graded probe targets; JSON keeps the legacy
+// probe-target keys summary.total/reachable/risk.
 func summaryMainLine(s model.Summary) string {
-	line := fmt.Sprintf("Probe targets (IP+port+transport per service): Total=%d Reachable=%d | Grade (graded probe targets): pass=%d warn=%d fail=%d unknown=%d | Risk (probe targets with data): critical=%d high=%d medium=%d low=%d unknown=%d | Partial=%d",
-		s.Total, s.Reachable,
-		s.Overall[model.GradePass], s.Overall[model.GradeWarn], s.Overall[model.GradeFail], s.Overall[model.GradeUnknown],
-		s.Risk[model.RiskCritical], s.Risk[model.RiskHigh], s.Risk[model.RiskMedium], s.Risk[model.RiskLow], s.Risk[model.RiskUnknown],
-		s.Partial)
-	if s.Errored > 0 {
-		line += fmt.Sprintf(" | Errored=%d", s.Errored)
-	}
-	return line
+	return fmt.Sprintf("Services (name+port+protocol): Total=%d Reachable=%d | Graded=%d | Risk (graded services): critical=%d high=%d medium=%d low=%d unknown=%d | PQC-ready (KEX/HNDL pass)=%d",
+		s.Services, s.ServicesReachable, s.ServicesGraded,
+		s.ServiceRisk[model.RiskCritical], s.ServiceRisk[model.RiskHigh], s.ServiceRisk[model.RiskMedium], s.ServiceRisk[model.RiskLow], s.ServiceRisk[model.RiskUnknown],
+		s.ServicesPQCReady)
 }
 
 // policyOverrideNote is the report header line shown when treat_rejected_pq_group_as

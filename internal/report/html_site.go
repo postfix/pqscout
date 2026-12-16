@@ -342,7 +342,7 @@ func (c *siteCtx) servicesRows(services []*siteService, remIdx map[remediationGr
 		fmt.Fprintf(&b, "<tr class=\"data-row\" id=\"%s\" data-class=\"%s\" data-risk=\"%s\"><td class=\"mono\">%s</td><td>%s</td><td>%d</td><td>%s</td><td>%s</td><td class=\"summary-cell\">%s</td><td>%s</td><td>%s</td><td>%s</td></tr>\n",
 			s.anchor, esc(string(s.class)), esc(riskClass(rep)), esc(serviceLabel(s)), classTag(s.class), len(s.targets), grade, riskBadgeHTML(rep),
 			esc(formatRiskSummary(rep)), esc(pq), esc(ca), esc(orDash(model.CanonicalCloudProvider(rep.CloudProvider))))
-		fmt.Fprintf(&b, "<tr class=\"detail-row\"><td colspan=\"9\"><details><summary>%d probe target(s), certificate and remediation</summary>", len(s.targets))
+		fmt.Fprintf(&b, "<tr class=\"detail-row\"><td colspan=\"9\"><details><summary>%d IP address(es), certificate and remediation</summary>", len(s.targets))
 		if rep.TLS != nil && len(rep.TLS.CertChain) > 0 {
 			l := rep.TLS.CertChain[0]
 			fmt.Fprintf(&b, "<p class=\"site-cert\">Leaf: %s | issuer: %s | expires: %s (%d days) | chain length: %d</p>",
@@ -352,7 +352,7 @@ func (c *siteCtx) servicesRows(services []*siteService, remIdx map[remediationGr
 			key := remediationGroupKey{Platform: r.Platform, Ownership: r.Ownership, Priority: r.Priority}
 			fmt.Fprintf(&b, "<p>Remediation: <a href=\"remediation.html#r%d\">%s (%s)</a> - %s</p>", remIdx[key]+1, esc(r.Platform), esc(r.Priority), esc(r.Summary))
 		}
-		b.WriteString("<table class=\"site-table\"><thead><tr><th>Probe target (IP)</th><th>Class</th><th>Diagnostic</th><th>Retries</th></tr></thead><tbody>")
+		b.WriteString("<table class=\"site-table\"><thead><tr><th>IP address</th><th>Class</th><th>Diagnostic</th><th>Retries</th></tr></thead><tbody>")
 		for _, t := range s.targets {
 			diag := "-"
 			if t.Diagnostic != nil {
@@ -425,7 +425,7 @@ func WriteHTMLSite(dir string, report model.ScanReport) error {
 			pos++
 		}
 	}
-	c.paged("services", "Services (name:port/protocol)", "services", "", "<thead><tr><th>Service</th><th>Class</th><th>Probe targets</th><th>Grade</th><th>Risk</th><th>Risk summary</th><th>PQ group result</th><th>CA</th><th>Provider</th></tr></thead>", flatten(svcPages), siteServicesPerPage)
+	c.paged("services", "Services (name:port/protocol)", "services", "", "<thead><tr><th>Service</th><th>Class</th><th>IPs</th><th>Grade</th><th>Risk</th><th>Risk summary</th><th>PQ group result</th><th>CA</th><th>Provider</th></tr></thead>", flatten(svcPages), siteServicesPerPage)
 	c.paged("endpoints", "Endpoints (DNS names)", "endpoints", "", "<thead><tr><th>Endpoint (DNS name)</th><th>Services</th><th>Service links (port/protocol)</th><th>Worst class</th><th>Worst risk</th><th>Providers</th></tr></thead>", c.endpointsRows(names), siteEndpointsPerPage)
 	c.diagnosticsPages(services)
 	c.remediationPage(groups)

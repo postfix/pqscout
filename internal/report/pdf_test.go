@@ -363,7 +363,7 @@ func TestPDFUsesServicesAsOneUnitForVerdictRiskAndDimensions(t *testing.T) {
 		"1 pass / 1 warn / 0 fail / 0 unknown", // Classical hygiene: a = warn (worst), b = pass
 		"Certificate authorities (services)",
 		"\nCA One\n",
-		"A service with several IPs is shown by its worst IP; probe-target counts are in the JSON/HTML.",
+		"A service served from several IP addresses is shown by its worst IP address.",
 	} {
 		if !strings.Contains(all, want) {
 			t.Errorf("PDF text lacks %q", want)
