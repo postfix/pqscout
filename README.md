@@ -105,14 +105,6 @@ Contents, in order: cover (scope, policy, tool version, scan date, duration, "N 
 
 The PDF stays readable for large scans (a scan of 5,000 services gives about 45 pages): lists are capped and each cap prints an "N more ... see the JSON report" line. Caps: top findings 40, remediation steps 8 per group, reason groups 40, `pq_intolerant` services 1000, non-graded services 300, Appendix A 1500, inventory charts 8 entries each, the contents and the PDF outline list every remediation group (the contents flows onto a second page). Text outside Latin, Greek and Cyrillic (the embedded Go fonts) is printed as `?`.
 
-Example pages (real scan of an authorized target, 45 pages, about 250 KB):
-
-| Cover and verdict | Executive summary |
-| --- | --- |
-| ![PDF cover](./docs/images/pdf-cover.png) | ![PDF executive summary](./docs/images/pdf-summary.png) |
-| **Top findings** | **Diagnostics** |
-| ![PDF top findings](./docs/images/pdf-top-findings.png) | ![PDF diagnostics](./docs/images/pdf-diagnostics.png) |
-
 Navigation: every contents row is one full-width link, every page footer links back to "Contents", and the PDF outline (bookmark panel) holds the sections plus one entry per remediation group.
 
 ### Multi-page HTML site (`--html-out DIR`)
