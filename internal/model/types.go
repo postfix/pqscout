@@ -7,7 +7,8 @@ import (
 	"time"
 )
 
-const SchemaVersion = "1.0"
+// SchemaVersion 1.1 adds endpoint_class, reachability, diagnostic and probes[]; 1.0 reports still parse.
+const SchemaVersion = "1.1"
 
 var (
 	ErrProbeBudgetExceeded = errors.New("probe budget exceeded")
@@ -23,13 +24,13 @@ type Prober interface {
 type Protocol string
 
 const (
-	ProtocolTLS     Protocol = "tls"
-	ProtocolSSH     Protocol = "ssh"
-	ProtocolSMTP    Protocol = "smtp"
-	ProtocolIMAP    Protocol = "imap"
-	ProtocolPOP3    Protocol = "pop3"
-	ProtocolLDAP    Protocol = "ldap"
-	ProtocolFTP     Protocol = "ftp"
+	ProtocolTLS        Protocol = "tls"
+	ProtocolSSH        Protocol = "ssh"
+	ProtocolSMTP       Protocol = "smtp"
+	ProtocolIMAP       Protocol = "imap"
+	ProtocolPOP3       Protocol = "pop3"
+	ProtocolLDAP       Protocol = "ldap"
+	ProtocolFTP        Protocol = "ftp"
 	ProtocolIKE        Protocol = "ike"
 	ProtocolIKENATT    Protocol = "ike-natt"
 	ProtocolQUIC       Protocol = "quic"
@@ -81,6 +82,9 @@ const (
 	GradeWarn    GradeStatus = "warn"
 	GradeFail    GradeStatus = "fail"
 	GradeUnknown GradeStatus = "unknown"
+	// GradeNA is the neutral grade of endpoints that could not be graded (class n/a,
+	// unreachable, unconfirmed). It is never counted in Summary.Overall.
+	GradeNA GradeStatus = "n/a"
 )
 
 // NewStatusCounts returns a status count map with all four GradeStatus keys initialized to 0.
@@ -130,24 +134,35 @@ type Target struct {
 }
 
 type EndpointError struct {
-	Code    string `json:"code"`  // "dns_error" | "dial_error" | "timeout" | "rate_limited" | "protocol_error" | "circuit_open"
+	Code    string `json:"code"`  // "dns_error" | "dial_error" | "timeout" | "probe_budget" | "protocol_error" | "circuit_open"
 	Stage   string `json:"stage"` // "resolve" | "starttls" | "tls_handshake" | "tls_groups" | "tls_ciphers" | "ssh_kexinit" | "ssh_hostkeys"
 	Message string `json:"message"`
 }
 
 type ScanMetadata struct {
-	ToolVersion      string    `json:"tool_version"`
-	ScannedAt        time.Time `json:"scanned_at"`
-	DurationMS       int64     `json:"duration_ms"`
-	PolicyName       string    `json:"policy_name"` // defaults to PolicyBase if custom policy omits name
-	PolicyBase       string    `json:"policy_base"`
-	TargetsTotal     int       `json:"targets_total"`
-	SkippedNmapPorts int       `json:"skipped_nmap_ports,omitempty"`
+	ToolVersion string    `json:"tool_version"`
+	ScannedAt   time.Time `json:"scanned_at"`
+	DurationMS  int64     `json:"duration_ms"`
+	PolicyName  string    `json:"policy_name"` // defaults to PolicyBase if custom policy omits name
+	PolicyBase  string    `json:"policy_base"`
+	// TreatRejectedPQGroupAs is set only when the policy overrides the default (non_pq_finding).
+	TreatRejectedPQGroupAs string `json:"treat_rejected_pq_group_as,omitempty"`
+	TargetsTotal           int    `json:"targets_total"`
+	SkippedNmapPorts       int    `json:"skipped_nmap_ports,omitempty"`
 }
 
 type Summary struct {
 	Total            int                 `json:"total"`
-	Errored          int                 `json:"errored"`
+	Reachable        int                 `json:"reachable"` // graded + errored + n/a + partial
+	Graded           int                 `json:"graded"`
+	Errored          int                 `json:"errored"` // class errored only
+	NA               int                 `json:"n_a"`
+	Partial          int                 `json:"partial"`
+	Unconfirmed      int                 `json:"unconfirmed"`
+	Unreachable      int                 `json:"unreachable"`
+	Rejected         int                 `json:"rejected"`      // probe-level, final status only
+	Throttled        int                 `json:"throttled"`     // probe-level, final status only
+	PQIntolerant     int                 `json:"pq_intolerant"` // probe-level, final status only
 	Truncated        int                 `json:"truncated"`
 	Risk             map[RiskLevel]int   `json:"risk"`              // all 5 keys initialized to 0
 	Overall          map[GradeStatus]int `json:"overall"`           // all 4 keys initialized to 0
@@ -176,9 +191,13 @@ type EndpointResult struct {
 	ProbesSent      int              `json:"probes_sent"`
 	ProbesTruncated bool             `json:"probes_truncated,omitempty"`
 	TruncatedStage  string           `json:"truncated_stage,omitempty"`  // "tls_groups" | "tls_ciphers" | "ssh_hostkeys"
-	TruncatedReason string           `json:"truncated_reason,omitempty"` // "probe_budget" | "rate_limited" | "circuit_open" | "target_timeout"
+	TruncatedReason string           `json:"truncated_reason,omitempty"` // a Reason enum value (see reasons.go)
 	Warnings        []string         `json:"warnings,omitempty"`         // single consolidated warning slice
-	Error           *EndpointError   `json:"error,omitempty"`
+	Error           *EndpointError   `json:"error,omitempty"`            // legacy; also populated for n/a, unreachable, unconfirmed and ok=0 partial endpoints
+	Reachability    Reachability     `json:"reachability,omitempty"`
+	EndpointClass   EndpointClass    `json:"endpoint_class,omitempty"`
+	Diagnostic      *Diagnostic      `json:"diagnostic,omitempty"`
+	Probes          []ProbeRecord    `json:"probes,omitempty"`
 	TLS             *TLSResult       `json:"tls,omitempty"`
 	SSH             *SSHResult       `json:"ssh,omitempty"`
 	IKE             *IKEResult       `json:"ike,omitempty"`
@@ -232,8 +251,8 @@ type NamedGroupInfo struct {
 type TLSResult struct {
 	StartTLSUsed         bool              `json:"starttls_used"` // true whenever a STARTTLS protocol path is attempted
 	StartTLSSupported    *bool             `json:"starttls_supported,omitempty"`
-	QUICVersion          string            `json:"quic_version,omitempty"` // e.g. "QUIC v1" for quic:// endpoints
-	DTLSVersion          string            `json:"dtls_version,omitempty"` // e.g. "DTLS 1.3" | "DTLS 1.2" | "DTLS 1.0"
+	QUICVersion          string            `json:"quic_version,omitempty"`  // e.g. "QUIC v1" for quic:// endpoints
+	DTLSVersion          string            `json:"dtls_version,omitempty"`  // e.g. "DTLS 1.3" | "DTLS 1.2" | "DTLS 1.0"
 	VPNTransport         string            `json:"vpn_transport,omitempty"` // e.g. "openvpn-udp" | "openvpn-tcp"
 	ALPN                 string            `json:"alpn,omitempty"`          // negotiated ALPN e.g. "h3"
 	NegotiatedVersion    string            `json:"negotiated_version,omitempty"`
@@ -297,8 +316,8 @@ type SSHResult struct {
 }
 
 type SSHHostKeyInfo struct {
-	Algorithm         string       `json:"algorithm"`          // negotiated KEXINIT algorithm e.g. "rsa-sha2-512", "ssh-ed25519", "ssh-ed25519-cert-v01@openssh.com"
-	KeyType           string       `json:"key_type"`           // "RSA" | "ECDSA" | "Ed25519" | "DSA" | raw wire string
+	Algorithm         string       `json:"algorithm"` // negotiated KEXINIT algorithm e.g. "rsa-sha2-512", "ssh-ed25519", "ssh-ed25519-cert-v01@openssh.com"
+	KeyType           string       `json:"key_type"`  // "RSA" | "ECDSA" | "Ed25519" | "DSA" | raw wire string
 	Bits              int          `json:"bits,omitempty"`
 	Curve             string       `json:"curve,omitempty"`    // "P-256" | "P-384" | "P-521"
 	SHA256Fingerprint string       `json:"sha256_fingerprint"` // "SHA256:<unpadded-base64>" over full K_S wire blob (matches ssh-keygen -lf)
@@ -359,6 +378,7 @@ type DimensionGrade struct {
 
 type GradeVerdict struct {
 	Overall          GradeStatus    `json:"overall"`
+	Incomplete       bool           `json:"incomplete,omitempty"` // true for class partial: graded from collected data only
 	Risk             RiskAssessment `json:"risk"`
 	KEXHNDL          DimensionGrade `json:"kex_hndl"`
 	AuthLifetime     DimensionGrade `json:"auth_lifetime"`

@@ -65,8 +65,8 @@ func TestWriteJSON_SchemaAndRoundTrip(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &raw); err != nil {
 		t.Fatalf("json.Unmarshal raw: %v", err)
 	}
-	if raw["schema_version"] != "1.0" {
-		t.Errorf("schema_version = %v, want 1.0", raw["schema_version"])
+	if raw["schema_version"] != "1.1" {
+		t.Errorf("schema_version = %v, want 1.1", raw["schema_version"])
 	}
 	summaryRaw := raw["summary"].(map[string]any)
 	for _, dim := range []string{"overall", "kex_hndl", "auth_lifetime", "classical_hygiene"} {
@@ -118,8 +118,10 @@ func TestWriteTableAndMarkdown_RiskCAProviderAndSNIFormatting(t *testing.T) {
 		},
 		Summary: model.Summary{
 			Total:     4,
+			Reachable: 4,
 			Errored:   1,
 			Truncated: 0,
+			Overall:   map[model.GradeStatus]int{model.GradePass: 1, model.GradeWarn: 1, model.GradeFail: 1, model.GradeUnknown: 0},
 			Risk: map[model.RiskLevel]int{
 				model.RiskCritical: 0,
 				model.RiskHigh:     1,
@@ -205,7 +207,7 @@ func TestWriteTableAndMarkdown_RiskCAProviderAndSNIFormatting(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Endpoint", "Protocol", "Provider", "Server", "CA Issuer", "Risk", "Risk Summary",
-		"Total=4 Errored=1 Truncated=0 | Risk: critical=0 high=1 medium=1 low=1 unknown=1",
+		"Total=4 Reachable=4 | Grade: pass=1 warn=1 fail=1 unknown=0 | Risk: critical=0 high=1 medium=1 low=1 unknown=1 | Partial=0 | Errored=1",
 		"CA Issuers: DigiCert (1), Let's Encrypt (1)",
 		"Cloud / CDN: AWS (CloudFront) (1), Cloudflare (1)",
 		"Servers: cloudflare (1), nginx/1.24.0 (1)",

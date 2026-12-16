@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,9 +73,86 @@ func TestDeriveInitialProtectors_RFC9001Vector(t *testing.T) {
 	}
 }
 
+// mockQUICServerCfg configures startMockQUICServer. The behaviour fields apply per
+// client attempt (a distinct client UDP address): attempts 1..N when the matching
+// *FirstN field is set, every attempt when it is zero. All behaviours are optional.
 type mockQUICServerCfg struct {
 	tlsCfg       *tls.Config
 	requireRetry bool
+
+	closeCode    uint64 // non-zero: answer with an Initial CONNECTION_CLOSE carrying this code
+	closeApp     bool   // use the application CONNECTION_CLOSE frame (0x1d) instead of 0x1c
+	closeFirstN  int
+	silent       bool // read the client's datagrams and never answer
+	silentFirstN int
+	versionNeg   bool // answer with a Version Negotiation packet that omits QUIC v1
+	reset        bool // answer with a stateless-reset look-alike (short header)
+	garbage      bool // answer with an Initial the client cannot decrypt (reply, no handshake)
+	alwaysRetry  bool // answer every Initial with a Retry, never accepting the token
+
+	stats *mockQUICStats
+}
+
+// mockQUICStats counts client attempts (distinct client UDP addresses) seen by the mock.
+type mockQUICStats struct{ attempts atomic.Int32 }
+
+func (c mockQUICServerCfg) behaviour(attempt int) string {
+	within := func(n int) bool { return n == 0 || attempt <= n }
+	switch {
+	case c.silent && within(c.silentFirstN):
+		return "silent"
+	case c.closeCode != 0 && within(c.closeFirstN):
+		return "close"
+	case c.versionNeg:
+		return "vn"
+	case c.reset:
+		return "reset"
+	case c.garbage:
+		return "garbage"
+	case c.alwaysRetry:
+		return "retry"
+	}
+	return ""
+}
+
+// mockSpecialReply writes the scripted non-handshake answer to the client's first packet.
+func mockSpecialReply(pc net.PacketConn, addr net.Addr, pkt parsedLongPacket, b string, cfg mockQUICServerCfg) {
+	var out []byte
+	switch b {
+	case "close":
+		_, srv, err := deriveInitialProtectors(pkt.dcid)
+		if err != nil {
+			return
+		}
+		frame := encodeConnectionCloseFrame(cfg.closeCode)
+		if cfg.closeApp {
+			frame = appendVarint(appendVarint([]byte{0x1d}, cfg.closeCode), 0)
+		}
+		out, _ = buildInitialPacket(srv, pkt.scid, randomBytes(8), nil, 0, frame, 0)
+	case "garbage":
+		_, srv, err := deriveInitialProtectors(randomBytes(8))
+		if err != nil {
+			return
+		}
+		out, _ = buildInitialPacket(srv, pkt.scid, randomBytes(8), nil, 0, encodeCryptoFrame(0, []byte("junk")), 0)
+	case "vn":
+		out = append(out, 0x80|0x0a, 0, 0, 0, 0, byte(len(pkt.scid)))
+		out = append(out, pkt.scid...)
+		out = append(out, byte(len(pkt.dcid)))
+		out = append(out, pkt.dcid...)
+		out = append(out, 0x1a, 0x2a, 0x3a, 0x4a) // a version that is not QUIC v1
+	case "reset":
+		out = append([]byte{0x40 | randomBytes(1)[0]&0x3f}, randomBytes(40)...)
+	case "retry":
+		out = append(out, 0xC0|(longTypeRetry<<4), 0, 0, 0, 1, byte(len(pkt.scid)))
+		out = append(out, pkt.scid...)
+		out = append(out, 8, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22)
+		out = append(out, []byte("mock-retry-token-1234")...)
+		out = append(out, make([]byte, 16)...)
+	}
+	if out != nil {
+		_, _ = pc.WriteTo(out, addr)
+	}
 }
 
 func startMockQUICServer(t *testing.T, cfg mockQUICServerCfg) string {
@@ -103,6 +181,7 @@ func startMockQUICServer(t *testing.T, cfg mockQUICServerCfg) string {
 	retryToken := []byte("mock-retry-token-1234")
 	retrySCID := []byte{0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22}
 	conns := make(map[string]*srvConn)
+	attempts := make(map[string]int)
 
 	done := make(chan struct{})
 	go func() {
@@ -115,6 +194,21 @@ func startMockQUICServer(t *testing.T, cfg mockQUICServerCfg) string {
 			}
 			pkts, err := splitCoalescedPackets(buf[:n])
 			if err != nil || len(pkts) == 0 {
+				continue
+			}
+
+			idx, seen := attempts[addr.String()]
+			if !seen {
+				idx = len(attempts) + 1
+				attempts[addr.String()] = idx
+				if cfg.stats != nil {
+					cfg.stats.attempts.Add(1)
+				}
+			}
+			if b := cfg.behaviour(idx); b != "" {
+				if (!seen || b == "retry") && pkts[0].pktType == longTypeInitial {
+					mockSpecialReply(pc, addr, pkts[0], b, cfg)
+				}
 				continue
 			}
 
@@ -433,6 +527,7 @@ func TestProbe_TimeoutAndReassembler(t *testing.T) {
 	}
 	defer pc.Close()
 
+	fastRetry(t, 120*time.Millisecond)
 	var out model.EndpointResult
 	NewProber(nil).Probe(context.Background(), makeUDPDial(pc.LocalAddr().String(), 80*time.Millisecond), model.Target{
 		Host:     "127.0.0.1",
@@ -440,6 +535,10 @@ func TestProbe_TimeoutAndReassembler(t *testing.T) {
 		Protocol: model.ProtocolQUIC,
 		SNI:      "timeout.example.test",
 	}, &out)
+	// The prober records the probe; the legacy endpoint error is derived from the
+	// classification (silence = unconfirmed) by model.ApplyClassification.
+	out.Target = model.Target{Host: "127.0.0.1", Port: 443, Protocol: model.ProtocolQUIC}
+	model.ApplyClassification(&out)
 	if out.Error == nil || out.Error.Code != "timeout" || out.Error.Stage != "quic_handshake" {
 		t.Fatalf("expected timeout at quic_handshake, got %+v", out.Error)
 	}

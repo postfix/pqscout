@@ -12,15 +12,8 @@ import (
 // assessRisk computes a 0-100 PQC risk score, categorical risk level, and a concise
 // 1-2 sentence plain-English risk summary from raw endpoint observations and split grades.
 func assessRisk(res model.EndpointResult, verdict model.GradeVerdict, pol Policy) model.RiskAssessment {
-	if res.Error != nil {
-		return model.RiskAssessment{
-			Score: -1,
-			Level: model.RiskUnknown,
-			Summary: fmt.Sprintf(
-				"Scan failed during %s (%s): %s. Verify reachability or target settings and re-scan.",
-				res.Error.Stage, res.Error.Code, res.Error.Message,
-			),
-		}
+	if !res.HasData() {
+		return notGradedRisk(res)
 	}
 
 	if res.TLS == nil && res.SSH == nil && res.IKE == nil {
@@ -89,11 +82,42 @@ func assessRisk(res model.EndpointResult, verdict model.GradeVerdict, pol Policy
 	level := riskLevelFromScore(score)
 	summary := buildRiskSummary(res, verdict, pol)
 
+	if res.EffectiveClass() == model.ClassPartial {
+		summary = "Incomplete scan: " + summary
+	}
+
 	return model.RiskAssessment{
 		Score:   score,
 		Level:   level,
 		Summary: summary,
 	}
+}
+
+// notGradedRisk is the risk of an endpoint without gradable data: errored, n/a,
+// unreachable, unconfirmed, or partial with no ok probe.
+func notGradedRisk(res model.EndpointResult) model.RiskAssessment {
+	class := res.EffectiveClass()
+	detail := ""
+	switch {
+	case res.Error != nil && class == model.ClassErrored:
+		return model.RiskAssessment{
+			Score: -1,
+			Level: model.RiskUnknown,
+			Summary: fmt.Sprintf(
+				"Scan failed during %s (%s): %s. Verify reachability or target settings and re-scan.",
+				res.Error.Stage, res.Error.Code, res.Error.Message,
+			),
+		}
+	case res.Diagnostic != nil:
+		detail = ": " + model.DiagnosticText(class, *res.Diagnostic)
+	case res.Error != nil:
+		detail = ": " + res.Error.Message
+	}
+	summary := fmt.Sprintf("Not graded (%s)%s. PQC readiness was not assessed.", class, detail)
+	if class == model.ClassPartial {
+		summary = fmt.Sprintf("Incomplete scan: risk incomplete%s. Re-scan to obtain probed data.", detail)
+	}
+	return model.RiskAssessment{Score: -1, Level: model.RiskUnknown, Summary: summary}
 }
 
 func riskLevelFromScore(score int) model.RiskLevel {

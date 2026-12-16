@@ -190,8 +190,8 @@ func TestSMTPFailuresAndBounds(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		err := Upgrade(ctx, conn, model.ProtocolSMTP, "")
-		if !errors.Is(err, ErrTransientThrottle) {
-			t.Fatalf("err = %v, want ErrTransientThrottle", err)
+		if !errors.Is(err, ErrClosedByPeer) {
+			t.Fatalf("err = %v, want ErrClosedByPeer", err)
 		}
 	})
 
@@ -384,8 +384,8 @@ func TestPOP3Upgrade(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		err := Upgrade(ctx, conn, model.ProtocolPOP3, "")
-		if !errors.Is(err, ErrTransientThrottle) {
-			t.Fatalf("err = %v, want ErrTransientThrottle", err)
+		if !errors.Is(err, ErrClosedByPeer) {
+			t.Fatalf("err = %v, want ErrClosedByPeer", err)
 		}
 	})
 }
@@ -580,8 +580,8 @@ func TestLDAPUpgrade(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		err := Upgrade(ctx, conn, model.ProtocolLDAP, "")
-		if !errors.Is(err, ErrTransientThrottle) {
-			t.Fatalf("err = %v, want ErrTransientThrottle", err)
+		if !errors.Is(err, ErrClosedByPeer) {
+			t.Fatalf("err = %v, want ErrClosedByPeer", err)
 		}
 	})
 }

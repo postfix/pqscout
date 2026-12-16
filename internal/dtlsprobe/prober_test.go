@@ -366,7 +366,7 @@ func TestProbe_TimeoutAndTruncation(t *testing.T) {
 	defer pc.Close()
 
 	var out model.EndpointResult
-	NewProber(nil).Probe(context.Background(), makeUDPDial(pc.LocalAddr().String(), 80*time.Millisecond), model.Target{
+	fastProber(&sleepLog{}).Probe(context.Background(), makeUDPDial(pc.LocalAddr().String(), 80*time.Millisecond), model.Target{
 		Host:     "127.0.0.1",
 		Port:     443,
 		Protocol: model.ProtocolDTLS,

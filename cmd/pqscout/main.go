@@ -167,27 +167,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	tlsProber := tlsprobe.NewProber(rootPool, opts.ehloHost)
-	sshProber := sshprobe.NewProber()
-	ikeProber := ikeprobe.NewProber()
-	quicProber := quicprobe.NewProber(rootPool)
-	dtlsProber := dtlsprobe.NewProber(rootPool)
-	ovpnProber := openvpnprobe.NewProber(rootPool)
-	probers := map[model.Protocol]model.Prober{
-		model.ProtocolTLS:        tlsProber,
-		model.ProtocolSMTP:       tlsProber,
-		model.ProtocolIMAP:       tlsProber,
-		model.ProtocolPOP3:       tlsProber,
-		model.ProtocolLDAP:       tlsProber,
-		model.ProtocolFTP:        tlsProber,
-		model.ProtocolSSH:        sshProber,
-		model.ProtocolIKE:        ikeProber,
-		model.ProtocolIKENATT:    ikeProber,
-		model.ProtocolQUIC:       quicProber,
-		model.ProtocolDTLS:       dtlsProber,
-		model.ProtocolOpenVPN:    ovpnProber,
-		model.ProtocolOpenVPNTCP: ovpnProber,
-	}
+	probers := newProbers(rootPool, opts.ehloHost, opts.timeout)
 
 	dnsServers := parseCommaList(opts.dnsServers)
 	var progressOut io.Writer
@@ -263,7 +243,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 3
 	}
 
-	return exitCodeForEndpoints(scanReport.Endpoints, opts.failOnWarn)
+	code, msg := exitDecision(scanReport.Endpoints, opts.failOnWarn)
+	if msg != "" {
+		_, _ = fmt.Fprintln(stderr, msg)
+	}
+	return code
 }
 
 func buildReport(scanStart time.Time, skippedNmapPorts, targetsTotal int, pol policy.Policy, endpoints []model.EndpointResult) model.ScanReport {
@@ -281,23 +265,39 @@ func buildReport(scanStart time.Time, skippedNmapPorts, targetsTotal int, pol po
 		if endpoints[i].TLS != nil && endpoints[i].TLS.CAIssuer == "" && len(endpoints[i].TLS.CertChain) > 0 {
 			endpoints[i].TLS.CAIssuer = certinspect.ExtractCAIssuer(endpoints[i].TLS.CertChain[0])
 		}
+		model.ApplyClassification(&endpoints[i])
 		endpoints[i].Grade = policy.Evaluate(endpoints[i], pol, now)
 		endpoints[i].Remediation = policy.BuildRemediation(endpoints[i], pol)
-		if endpoints[i].Error != nil {
-			summary.Errored++
-		}
+		countClass(&summary, endpoints[i])
 		if endpoints[i].ProbesTruncated {
 			summary.Truncated++
 		}
-		summary.Overall[endpoints[i].Grade.Overall]++
-		summary.KEXHNDL[endpoints[i].Grade.KEXHNDL.Status]++
-		summary.AuthLifetime[endpoints[i].Grade.AuthLifetime.Status]++
-		summary.ClassicalHygiene[endpoints[i].Grade.ClassicalHygiene.Status]++
-		riskLevel := endpoints[i].Grade.Risk.Level
-		if riskLevel == "" {
-			riskLevel = model.RiskUnknown
+		for _, p := range endpoints[i].Probes {
+			// Probe-level counters use final statuses only: a probe that recovered after
+			// retries is ok and is not counted as throttled.
+			switch p.Status {
+			case model.StatusRejected:
+				summary.Rejected++
+			case model.StatusThrottled:
+				summary.Throttled++
+			case model.StatusPQIntolerant:
+				summary.PQIntolerant++
+			}
 		}
-		summary.Risk[riskLevel]++
+		if endpoints[i].EndpointClass == model.ClassGraded {
+			summary.Overall[endpoints[i].Grade.Overall]++
+			summary.KEXHNDL[endpoints[i].Grade.KEXHNDL.Status]++
+			summary.AuthLifetime[endpoints[i].Grade.AuthLifetime.Status]++
+			summary.ClassicalHygiene[endpoints[i].Grade.ClassicalHygiene.Status]++
+		}
+		if endpoints[i].HasData() {
+			// graded + partial(ok>=1); the partial risk is flagged incomplete in its summary.
+			riskLevel := endpoints[i].Grade.Risk.Level
+			if riskLevel == "" {
+				riskLevel = model.RiskUnknown
+			}
+			summary.Risk[riskLevel]++
+		}
 
 		if endpoints[i].TLS != nil && endpoints[i].TLS.CAIssuer != "" {
 			if summary.CAIssuers == nil {
@@ -322,16 +322,21 @@ func buildReport(scanStart time.Time, skippedNmapPorts, targetsTotal int, pol po
 		}
 	}
 
+	overridden := ""
+	if pol.TreatRejectedPQGroupAs != "" && pol.TreatRejectedPQGroupAs != policy.RejectedPQNonPQFinding {
+		overridden = pol.TreatRejectedPQGroupAs
+	}
 	return model.ScanReport{
 		SchemaVersion: model.SchemaVersion,
 		Metadata: model.ScanMetadata{
-			ToolVersion:      version,
-			ScannedAt:        scanStart,
-			DurationMS:       time.Since(scanStart).Milliseconds(),
-			PolicyName:       pol.Name,
-			PolicyBase:       pol.Base,
-			TargetsTotal:     targetsTotal,
-			SkippedNmapPorts: skippedNmapPorts,
+			TreatRejectedPQGroupAs: overridden,
+			ToolVersion:            version,
+			ScannedAt:              scanStart,
+			DurationMS:             time.Since(scanStart).Milliseconds(),
+			PolicyName:             pol.Name,
+			PolicyBase:             pol.Base,
+			TargetsTotal:           targetsTotal,
+			SkippedNmapPorts:       skippedNmapPorts,
 		},
 		Summary:   summary,
 		Endpoints: endpoints,
@@ -353,25 +358,84 @@ func renderStdout(w io.Writer, format string, scanReport model.ScanReport) error
 	}
 }
 
+// countClass adds ep to the class counters. total = graded + errored + n/a + partial +
+// unconfirmed + unreachable; reachable = graded + errored + n/a + partial.
+func countClass(s *model.Summary, ep model.EndpointResult) {
+	switch ep.EffectiveClass() {
+	case model.ClassGraded:
+		s.Graded++
+	case model.ClassErrored:
+		s.Errored++
+	case model.ClassNA:
+		s.NA++
+	case model.ClassPartial:
+		s.Partial++
+	case model.ClassUnconfirmed:
+		s.Unconfirmed++
+		return
+	case model.ClassUnreachable:
+		s.Unreachable++
+		return
+	}
+	s.Reachable++
+}
+
 func exitCodeForEndpoints(endpoints []model.EndpointResult, failOnWarn bool) int {
-	hasPolicyFailure := false
+	code, _ := exitDecision(endpoints, failOnWarn)
+	return code
+}
+
+// exitDecision implements the exit-code truth table, keyed on endpoint class (never on
+// the legacy error field, which stays populated for n/a and unreachable endpoints):
+//
+//	any errored endpoint or error probe        -> 2 (wins over everything)
+//	else graded/partial(ok>=1) fail or unknown -> 1 (a known failure is never masked)
+//	else warn with --fail-on-warn              -> 1
+//	else any partial                           -> 4
+//	else no reachable endpoint (total > 0)     -> 2, "no reachable endpoints"
+//	else                                       -> 0
+//
+// A partial endpoint with no ok probe never takes the fail/warn/unknown branch.
+func exitDecision(endpoints []model.EndpointResult, failOnWarn bool) (int, string) {
+	var errored, failed, warned, partial bool
+	reachable := 0
 	for _, ep := range endpoints {
-		if ep.Error != nil || ep.ProbesTruncated {
-			return 2
+		class := ep.EffectiveClass()
+		if class != model.ClassUnreachable && class != model.ClassUnconfirmed {
+			reachable++
+		}
+		if class == model.ClassErrored || (ep.Diagnostic != nil && ep.Diagnostic.Reason == model.ReasonProbeError) {
+			errored = true
+		}
+		for _, p := range ep.Probes {
+			if p.Status == model.StatusError {
+				errored = true
+			}
+		}
+		if class == model.ClassPartial {
+			partial = true
+		}
+		if !ep.HasData() {
+			continue
 		}
 		switch ep.Grade.Overall {
 		case model.GradeFail, model.GradeUnknown:
-			hasPolicyFailure = true
+			failed = true
 		case model.GradeWarn:
-			if failOnWarn {
-				hasPolicyFailure = true
-			}
+			warned = true
 		}
 	}
-	if hasPolicyFailure {
-		return 1
+	switch {
+	case errored:
+		return 2, ""
+	case failed, warned && failOnWarn:
+		return 1, ""
+	case partial:
+		return 4, ""
+	case len(endpoints) > 0 && reachable == 0:
+		return 2, "no reachable endpoints"
 	}
-	return 0
+	return 0, ""
 }
 
 func writeReportFile(outPath string, render func(io.Writer) error) error {
@@ -622,4 +686,36 @@ func loadCABundle(path string) (*x509.CertPool, error) {
 		return nil, fmt.Errorf("no valid certificates found in %q", path)
 	}
 	return pool, nil
+}
+
+// newProbers builds the protocol probers; timeout (--timeout) is the base of the
+// 5/10/20 s retry escalation in every prober that retries.
+func newProbers(rootPool *x509.CertPool, ehloHost string, timeout time.Duration) map[model.Protocol]model.Prober {
+	tlsProber := tlsprobe.NewProber(rootPool, ehloHost)
+	tlsProber.SetProbeTimeout(timeout)
+	sshProber := sshprobe.NewProber()
+	sshProber.SetProbeTimeout(timeout)
+	ikeProber := ikeprobe.NewProber()
+	ikeProber.SetProbeTimeout(timeout)
+	quicProber := quicprobe.NewProber(rootPool)
+	quicProber.SetProbeTimeout(timeout)
+	dtlsProber := dtlsprobe.NewProber(rootPool)
+	dtlsProber.SetProbeTimeout(timeout)
+	ovpnProber := openvpnprobe.NewProber(rootPool)
+	ovpnProber.SetProbeTimeout(timeout)
+	return map[model.Protocol]model.Prober{
+		model.ProtocolTLS:        tlsProber,
+		model.ProtocolSMTP:       tlsProber,
+		model.ProtocolIMAP:       tlsProber,
+		model.ProtocolPOP3:       tlsProber,
+		model.ProtocolLDAP:       tlsProber,
+		model.ProtocolFTP:        tlsProber,
+		model.ProtocolSSH:        sshProber,
+		model.ProtocolIKE:        ikeProber,
+		model.ProtocolIKENATT:    ikeProber,
+		model.ProtocolQUIC:       quicProber,
+		model.ProtocolDTLS:       dtlsProber,
+		model.ProtocolOpenVPN:    ovpnProber,
+		model.ProtocolOpenVPNTCP: ovpnProber,
+	}
 }

@@ -14,6 +14,7 @@ import (
 
 	"github.com/postfix/pqscout/internal/certinspect"
 	"github.com/postfix/pqscout/internal/model"
+	"github.com/postfix/pqscout/internal/scanner"
 	"github.com/postfix/pqscout/internal/starttls"
 )
 
@@ -23,18 +24,35 @@ var _ model.Prober = (*Prober)(nil)
 type Prober struct {
 	rootPool *x509.CertPool
 	ehloHost string
+	// probeTimeout is the scanner's base per-probe I/O timeout; retries escalate from it.
+	probeTimeout time.Duration
+	env          env
 }
 
 // NewProber creates a new hybrid TLS/STARTTLS Prober.
 func NewProber(rootPool *x509.CertPool, ehloHost string) *Prober {
 	return &Prober{
-		rootPool: rootPool,
-		ehloHost: ehloHost,
+		rootPool:     rootPool,
+		ehloHost:     ehloHost,
+		probeTimeout: defaultProbeTimeout,
+		env:          realEnv(),
 	}
 }
 
+// SetProbeTimeout sets the base per-probe I/O timeout that retries escalate from
+// (x2, then x4). It must match the scanner's --timeout; the default is 5 s.
+func (p *Prober) SetProbeTimeout(d time.Duration) {
+	if d > 0 {
+		p.probeTimeout = d
+	}
+}
+
+// ProbeTimeout returns the base per-probe I/O timeout retries escalate from.
+func (p *Prober) ProbeTimeout() time.Duration { return p.probeTimeout }
+
 // Probe executes Stage 1 (crypto/tls handshake + cert capture), Stage 2 (TLS 1.3 NamedGroup enumeration),
-// and Stage 3 (TLS 1.3-1.0 cipher suite enumeration) against target.
+// and Stage 3 (TLS 1.3-1.0 cipher suite enumeration) against target. Every probe outcome is
+// recorded in out.Probes; a failing probe goes through the retry procedure (see retry.go).
 func (p *Prober) Probe(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult) {
 	if out == nil {
 		return
@@ -42,17 +60,59 @@ func (p *Prober) Probe(ctx context.Context, dial model.DialFunc, target model.Ta
 	out.TLS = &model.TLSResult{
 		StartTLSUsed: target.Protocol.IsSTARTTLS(),
 	}
+	s := p.newScan(ctx, dial, target, out)
+	defer s.finish()
 
-	if ok := p.runStage1(ctx, dial, target, out); !ok {
+	if ok := s.runStage1(ctx); !ok {
 		return
 	}
 
-	needNonEmptyKeyShare, ok := p.runStage2(ctx, dial, target, out)
+	needNonEmptyKeyShare, ok := s.runStage2(ctx)
 	if !ok {
 		return
 	}
 
-	p.runStage3(ctx, dial, target, out, needNonEmptyKeyShare)
+	s.runStage3(ctx, needNonEmptyKeyShare)
+}
+
+// finish publishes the truncation fields when the probe set classifies as partial.
+func (s *scan) finish() {
+	c := model.Classify(s.target.Protocol.TransportNetwork(), s.out.Probes)
+	if c.Class != model.ClassPartial {
+		return
+	}
+	s.out.ProbesTruncated = true
+	if s.out.TruncatedStage == "" {
+		s.out.TruncatedStage = c.Stage
+	}
+	s.out.TruncatedReason = string(c.Reason)
+	s.out.AppendWarning("partial:" + string(c.Reason))
+}
+
+// notProbed records groups left unprobed by a cut.
+func (s *scan) notProbed(stage string, groups ...[]uint16) {
+	for _, gs := range groups {
+		for _, g := range gs {
+			s.out.Probes = append(s.out.Probes, model.ProbeRecord{
+				Stage: stage, Group: groupName(g), Status: model.StatusNotProbed, PQ: isPQGroup(g),
+			})
+		}
+	}
+}
+
+func (s *scan) recordOK(stage string, group uint16, evidence string, retries int) {
+	rec := model.ProbeRecord{Stage: stage, Status: model.StatusOK, Evidence: evidence, Retries: retries, Connected: true}
+	if group != 0 {
+		rec.Group, rec.PQ = groupName(group), isPQGroup(group)
+	}
+	s.out.Probes = append(s.out.Probes, rec)
+}
+
+// recordAlert records a fatal alert answer as rejected with the alert code in evidence.
+func (s *scan) recordAlert(rq request, resp ServerResponse, retries int) {
+	if f, ok := classifyAlert(resp); ok {
+		s.recordFail(rq, f, retries)
+	}
 }
 
 func (p *Prober) dialAndUpgrade(ctx context.Context, dial model.DialFunc, target model.Target) (net.Conn, string, error) {
@@ -69,23 +129,60 @@ func (p *Prober) dialAndUpgrade(ctx context.Context, dial model.DialFunc, target
 	return conn, "", nil
 }
 
-func (p *Prober) runStage1(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult) bool {
-	conn, errStage, err := p.dialAndUpgrade(ctx, dial, target)
-	if err != nil {
-		if errors.Is(err, starttls.ErrSTARTTLSUnsupported) {
+// stage1State carries what one stage 1 attempt learned out of the retry callback.
+type stage1State struct {
+	state      tls.ConnectionState
+	haveState  bool
+	certs      [][]byte
+	finalErr   error // handshake failure that is an answer, not a transport failure
+	lastErr    error // last dial / transport error, for the legacy endpoint error
+	lastStage  string
+	unsupFound bool
+}
+
+// escalate raises the I/O deadline of conn to base<<n, capped by the target timeout.
+func (s *scan) escalate(conn net.Conn, n int) {
+	if n == 0 {
+		return
+	}
+	dl := s.env.now().Add(s.base << n)
+	if s.hasHard && s.hard.Before(dl) {
+		dl = s.hard
+	}
+	_ = conn.SetDeadline(dl)
+}
+
+// classifyGoTLSError turns a crypto/tls handshake failure that carries no certificate
+// into a probe failure. It never yields error: the peer answered or closed.
+func classifyGoTLSError(err error) failure {
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "remote error: tls:"):
+		return failure{kind: fAlert, status: model.StatusRejected, reason: model.ReasonTLSAlert, evidence: msg}
+	case errors.Is(err, io.EOF) || isResetOrPipe(err):
+		return failure{kind: fClosed, status: model.StatusClosedByPeer, reason: model.ReasonClosedByPeer, evidence: msg}
+	case strings.Contains(msg, "tls:"):
+		return failure{kind: fProto, status: model.StatusUnsupported, reason: model.ReasonUnsupportedService, evidence: msg}
+	}
+	return failure{kind: fAlert, status: model.StatusRejected, reason: model.ReasonHandshakeRejectedUnknownCause, evidence: msg}
+}
+
+func (s *scan) runStage1(ctx context.Context) bool {
+	target, out := s.target, s.out
+	var st stage1State
+	attempt := func(ctx context.Context, n int, retry bool) (ServerResponse, phase, error) {
+		st = stage1State{}
+		return s.stage1Attempt(ctx, n, retry, &st)
+	}
+	rq := request{stage: model.StageTLSHandshake, do: attempt}
+	r := s.run(ctx, rq)
+	if r.kind != kOK {
+		if errors.Is(st.lastErr, starttls.ErrSTARTTLSUnsupported) {
 			supported := false
 			out.TLS.StartTLSSupported = &supported
-			return false
+		} else {
+			out.Error = legacyStage1Error(ctx, st.lastErr, st.lastStage)
 		}
-		if errors.Is(err, starttls.ErrTransientThrottle) {
-			out.Error = &model.EndpointError{
-				Code:    "rate_limited",
-				Stage:   "starttls",
-				Message: err.Error(),
-			}
-			return false
-		}
-		out.Error = classifyStage1Error(err, errStage, ctx)
 		return false
 	}
 
@@ -93,8 +190,50 @@ func (p *Prober) runStage1(ctx context.Context, dial model.DialFunc, target mode
 		supported := true
 		out.TLS.StartTLSSupported = &supported
 	}
+	if st.haveState {
+		recordStage1State(out.TLS, st.state)
+	}
+	switch {
+	case st.finalErr == nil || len(st.certs) > 0:
+		ev := r.evidence
+		if st.finalErr != nil {
+			ev = evidenceWith(r.retries, "certificate captured, handshake incomplete: "+st.finalErr.Error())
+		}
+		s.recordOK(model.StageTLSHandshake, 0, ev, r.retries)
+	default:
+		s.recordFail(request{stage: model.StageTLSHandshake}, classifyGoTLSError(st.finalErr), r.retries)
+	}
 
-	modernState, capturedCerts, modernErr := p.doGoTLSHandshake(ctx, conn, &tls.Config{
+	if len(st.certs) > 0 {
+		populateCerts(out, st.certs, target.SNI, s.rootPool)
+	} else {
+		out.AppendWarning("tls_stage1_cert_unavailable")
+	}
+	return true
+}
+
+// stage1Attempt is one stage 1 try: dial (+ STARTTLS), crypto/tls handshake with the
+// modern config, and a legacy TLS 1.0-1.3 retry when no certificate was captured. It
+// returns an error only for failures the retry procedure handles (dial, throttle,
+// timeouts); a handshake that fails with an answer is left in st.
+func (s *scan) stage1Attempt(ctx context.Context, n int, retry bool, st *stage1State) (ServerResponse, phase, error) {
+	target := s.target
+	dctx := ctx
+	if retry {
+		dctx = scanner.WithRetry(ctx)
+	}
+	conn, errStage, err := s.dialAndUpgrade(dctx, s.dial, target)
+	if err != nil {
+		st.lastErr, st.lastStage = err, errStage
+		ph := phaseDial
+		if errStage == "starttls" && isNetTimeout(err) {
+			ph = phaseIO
+		}
+		return ServerResponse{}, ph, err
+	}
+	s.escalate(conn, n)
+
+	modernState, capturedCerts, modernErr := s.doGoTLSHandshake(ctx, conn, &tls.Config{
 		InsecureSkipVerify: true,
 		ServerName:         target.SNI,
 		CurvePreferences: []tls.CurveID{
@@ -107,57 +246,67 @@ func (p *Prober) runStage1(ctx context.Context, dial model.DialFunc, target mode
 			tls.CurveP521,
 		},
 	})
+	st.certs = capturedCerts
 
 	if modernErr == nil {
-		recordStage1State(out.TLS, modernState)
-	} else if len(capturedCerts) == 0 && ctx.Err() == nil {
+		st.state, st.haveState = modernState, true
+		return ServerResponse{}, phaseIO, nil
+	}
+	if len(capturedCerts) == 0 && ctx.Err() == nil {
 		// Retry once with TLS 1.0-1.3 and union of standard + insecure cipher suites.
-		conn2, errStage2, dialErr2 := p.dialAndUpgrade(ctx, dial, target)
+		conn2, errStage2, dialErr2 := s.dialAndUpgrade(scanner.WithRetry(ctx), s.dial, target)
 		if dialErr2 != nil {
-			if errors.Is(dialErr2, starttls.ErrTransientThrottle) {
-				out.Error = &model.EndpointError{
-					Code:    "rate_limited",
-					Stage:   "starttls",
-					Message: dialErr2.Error(),
-				}
-				return false
+			st.lastErr, st.lastStage = dialErr2, errStage2
+			if errors.Is(dialErr2, starttls.ErrTransientThrottle) ||
+				errors.Is(dialErr2, model.ErrCircuitOpen) || errors.Is(dialErr2, model.ErrProbeBudgetExceeded) ||
+				(isTransportTimeoutOrCancel(modernErr, ctx) && isTransportTimeoutOrCancel(dialErr2, ctx)) {
+				return ServerResponse{}, phaseDial, dialErr2
 			}
-			if errors.Is(dialErr2, model.ErrCircuitOpen) || errors.Is(dialErr2, model.ErrProbeBudgetExceeded) {
-				out.Error = classifyStage1Error(dialErr2, errStage2, ctx)
-				return false
-			}
-			if isTransportTimeoutOrCancel(modernErr, ctx) && isTransportTimeoutOrCancel(dialErr2, ctx) {
-				out.Error = classifyStage1Error(dialErr2, errStage2, ctx)
-				return false
-			}
-		} else {
-			legacyState, legacyCerts, legacyErr := p.doGoTLSHandshake(ctx, conn2, &tls.Config{
-				InsecureSkipVerify: true,
-				ServerName:         target.SNI,
-				MinVersion:         tls.VersionTLS10,
-				CipherSuites:       allGoCipherSuites(),
-			})
-			if len(legacyCerts) > 0 {
-				capturedCerts = legacyCerts
-			}
-			if legacyErr == nil {
-				recordStage1State(out.TLS, legacyState)
-			} else if len(capturedCerts) == 0 && isTransportTimeoutOrCancel(modernErr, ctx) && isTransportTimeoutOrCancel(legacyErr, ctx) {
-				out.Error = classifyStage1Error(legacyErr, "tls_handshake", ctx)
-				return false
-			}
+			st.finalErr = modernErr
+			return ServerResponse{}, phaseIO, nil
 		}
-	} else if len(capturedCerts) == 0 && ctx.Err() != nil {
-		out.Error = classifyStage1Error(modernErr, "tls_handshake", ctx)
-		return false
+		s.escalate(conn2, n)
+		legacyState, legacyCerts, legacyErr := s.doGoTLSHandshake(ctx, conn2, &tls.Config{
+			InsecureSkipVerify: true,
+			ServerName:         target.SNI,
+			MinVersion:         tls.VersionTLS10,
+			CipherSuites:       allGoCipherSuites(),
+		})
+		if len(legacyCerts) > 0 {
+			st.certs = legacyCerts
+		}
+		if legacyErr == nil {
+			st.state, st.haveState = legacyState, true
+			return ServerResponse{}, phaseIO, nil
+		}
+		st.finalErr = legacyErr
+		if len(st.certs) == 0 && isTransportTimeoutOrCancel(modernErr, ctx) && isTransportTimeoutOrCancel(legacyErr, ctx) {
+			st.lastErr, st.lastStage = legacyErr, "tls_handshake"
+			return ServerResponse{}, phaseIO, legacyErr
+		}
+		return ServerResponse{}, phaseIO, nil
 	}
+	st.finalErr = modernErr
+	if len(capturedCerts) == 0 && ctx.Err() != nil {
+		st.lastErr, st.lastStage = modernErr, "tls_handshake"
+		return ServerResponse{}, phaseIO, modernErr
+	}
+	return ServerResponse{}, phaseIO, nil
+}
 
-	if len(capturedCerts) > 0 {
-		populateCerts(out, capturedCerts, target.SNI, p.rootPool)
-	} else {
-		out.AppendWarning("tls_stage1_cert_unavailable")
+// legacyStage1Error keeps the pre-1.1 endpoint error codes for stage 1 failures that
+// had one; answers such as throttling or a closed connection carry none (the class
+// table derives the diagnostic).
+func legacyStage1Error(ctx context.Context, err error, stage string) *model.EndpointError {
+	if err == nil ||
+		errors.Is(err, starttls.ErrSTARTTLSUnsupported) || errors.Is(err, starttls.ErrTransientThrottle) ||
+		errors.Is(err, model.ErrProbeBudgetExceeded) {
+		return nil
 	}
-	return true
+	if f := classifyProbeFailure(ctx, phaseDial, err); f.kind == fClosed || f.kind == fReset {
+		return nil
+	}
+	return classifyStage1Error(err, stage, ctx)
 }
 
 func (p *Prober) doGoTLSHandshake(ctx context.Context, conn net.Conn, cfg *tls.Config) (tls.ConnectionState, [][]byte, error) {
@@ -213,66 +362,74 @@ func allGoCipherSuites() []uint16 {
 	return out
 }
 
-func (p *Prober) runStage2(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult) (bool, bool) {
-	if out.TLS.NegotiatedVersion != "TLS 1.3" {
+func (s *scan) runStage2(ctx context.Context) (bool, bool) {
+	const stage = model.StageTLSGroups
+	if s.out.TLS.NegotiatedVersion != "TLS 1.3" {
 		// 1-probe TLS 1.3 check before enumerating groups.
-		supported, ok := p.checkTLS13Supported(ctx, dial, target, out)
+		supported, ok := s.checkTLS13Supported(ctx)
 		if !ok {
 			return false, false
 		}
 		if !supported {
-			out.TLS.PQCGroupScanComplete = true
+			s.out.TLS.PQCGroupScanComplete = true
 			return false, true
 		}
 	}
 
 	needNonEmptyKeyShare := false
 	batches := [][]uint16{pqcGroupBatchIDs, classicalGroupBatchIDs}
-	for _, batch := range batches {
+	for bi, batch := range batches {
+		later := batches[bi+1:]
 		if needNonEmptyKeyShare {
-			if ok := p.probeGroupsNonEmptySingle(ctx, dial, target, out, batch); !ok {
+			if ok := s.probeGroupsNonEmptySingle(ctx, batch, later); !ok {
 				return true, false
 			}
 			continue
 		}
 
 		remaining := slices.Clone(batch)
+	probing:
 		for len(remaining) > 0 {
-			opts := HelloOptions{
-				Version:           VersionTLS13,
-				SNI:               target.SNI,
-				CipherSuites:      tls13SuiteIDs,
-				NamedGroups:       remaining,
-				EmptyKeyShare:     true,
-				IncludePQCSigAlgs: true,
+			rq := request{
+				stage:  stage,
+				groups: remaining,
+				pq:     bi == 0,
+				opts: HelloOptions{
+					Version:           VersionTLS13,
+					SNI:               s.target.SNI,
+					CipherSuites:      tls13SuiteIDs,
+					NamedGroups:       remaining,
+					EmptyKeyShare:     true,
+					IncludePQCSigAlgs: true,
+				},
 			}
-			resp, err := p.sendWireProbe(ctx, dial, target, opts, false)
-			if err != nil {
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				if isWireProtocolErr(err) {
-					out.AppendWarning("tls_protocol_error")
-					return needNonEmptyKeyShare, true
-				}
-				if reason, truncated := p.classifyProbeFailure(ctx, dial, target, out.TLS, err); truncated {
-					markTLSTruncated(out, "tls_groups", reason)
-					return needNonEmptyKeyShare, false
-				}
-				break
+			r := s.run(ctx, rq)
+			switch r.kind {
+			case kCut:
+				s.notProbed(stage, remaining)
+				s.notProbed(stage, later...)
+				return needNonEmptyKeyShare, false
+			case kProto:
+				s.out.AppendWarning("tls_protocol_error")
+				return needNonEmptyKeyShare, true
+			case kFailed:
+				break probing
 			}
+			resp := r.resp
 
 			if resp.AlertLevel != 0 {
 				// (1) On batched decode_error (50) or illegal_parameter (47) (or missing_extension 109),
 				// retry with single-group empty key_share probes.
 				if resp.AlertDesc == 50 || resp.AlertDesc == 47 || resp.AlertDesc == 109 {
-					switched, ok := p.probeGroupsEmptySingle(ctx, dial, target, out, remaining)
+					switched, ok := s.probeGroupsEmptySingle(ctx, remaining, later)
 					if switched {
 						needNonEmptyKeyShare = true
 					}
 					if !ok {
 						return needNonEmptyKeyShare, false
 					}
+				} else {
+					s.recordAlert(rq, resp, r.retries)
 				}
 				break
 			}
@@ -284,48 +441,47 @@ func (p *Prober) runStage2(ctx context.Context, dial model.DialFunc, target mode
 			if idx < 0 {
 				break
 			}
-			appendSupportedGroup(out.TLS, ToNamedGroupInfo(resp.SelectedGroup, "TLS 1.3", groupDetectionMode(resp)))
+			appendSupportedGroup(s.out.TLS, ToNamedGroupInfo(resp.SelectedGroup, "TLS 1.3", groupDetectionMode(resp)))
+			s.recordOK(stage, resp.SelectedGroup, r.evidence, r.retries)
 			remaining = slices.Delete(remaining, idx, idx+1)
 		}
 	}
 
-	out.TLS.PQCGroupScanComplete = true
+	s.out.TLS.PQCGroupScanComplete = true
 	return needNonEmptyKeyShare, true
 }
 
-func (p *Prober) checkTLS13Supported(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult) (supported bool, ok bool) {
+func (s *scan) checkTLS13Supported(ctx context.Context) (supported bool, ok bool) {
 	attempts := [][]uint16{
 		allTLS13GroupIDs(),
 		{0x001d, 0x0017},
 	}
 	for i, groups := range attempts {
-		checkOpts := HelloOptions{
+		rq := request{stage: model.StageTLSGroups, opts: HelloOptions{
 			Version:           VersionTLS13,
-			SNI:               target.SNI,
+			SNI:               s.target.SNI,
 			CipherSuites:      tls13SuiteIDs,
 			NamedGroups:       groups,
 			KeyShareGroup:     0x001d,
 			IncludePQCSigAlgs: true,
-		}
-		resp, err := p.sendWireProbe(ctx, dial, target, checkOpts, false)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return false, true
-			}
-			if isWireProtocolErr(err) {
-				out.AppendWarning("tls_protocol_error")
-				return false, false
-			}
-			if reason, truncated := p.classifyProbeFailure(ctx, dial, target, out.TLS, err); truncated {
-				markTLSTruncated(out, "tls_groups", reason)
-				return false, false
-			}
+		}}
+		r := s.run(ctx, rq)
+		switch r.kind {
+		case kCut:
+			s.notProbed(model.StageTLSGroups, allTLS13GroupIDs())
+			return false, false
+		case kProto:
+			s.out.AppendWarning("tls_protocol_error")
+			return false, false
+		case kFailed:
 			return false, true
 		}
+		resp := r.resp
 		if resp.AlertLevel != 0 {
 			if i == 0 && (resp.AlertDesc == 47 || resp.AlertDesc == 50) {
 				continue
 			}
+			s.recordAlert(rq, resp, r.retries)
 			return false, true
 		}
 		return resp.HandshakeVersion == VersionTLS13, true
@@ -333,92 +489,106 @@ func (p *Prober) checkTLS13Supported(ctx context.Context, dial model.DialFunc, t
 	return false, true
 }
 
-func (p *Prober) probeGroupsEmptySingle(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult, groups []uint16) (bool, bool) {
+// probeGroupsEmptySingle probes groups one by one with an empty key_share. later are
+// the groups of the following batches, recorded as not_probed when a cut ends the stage.
+func (s *scan) probeGroupsEmptySingle(ctx context.Context, groups []uint16, later [][]uint16) (bool, bool) {
+	const stage = model.StageTLSGroups
 	for i, g := range groups {
-		opts := HelloOptions{
-			Version:           VersionTLS13,
-			SNI:               target.SNI,
-			CipherSuites:      tls13SuiteIDs,
-			NamedGroups:       []uint16{g},
-			EmptyKeyShare:     true,
-			IncludePQCSigAlgs: true,
+		rq := request{
+			stage:  stage,
+			groups: []uint16{g},
+			pq:     isPQGroup(g),
+			opts: HelloOptions{
+				Version:           VersionTLS13,
+				SNI:               s.target.SNI,
+				CipherSuites:      tls13SuiteIDs,
+				NamedGroups:       []uint16{g},
+				EmptyKeyShare:     true,
+				IncludePQCSigAlgs: true,
+			},
 		}
-		resp, err := p.sendWireProbe(ctx, dial, target, opts, false)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				continue
-			}
-			if isWireProtocolErr(err) {
-				out.AppendWarning("tls_protocol_error")
-				return false, true
-			}
-			if reason, truncated := p.classifyProbeFailure(ctx, dial, target, out.TLS, err); truncated {
-				markTLSTruncated(out, "tls_groups", reason)
-				return false, false
-			}
+		r := s.run(ctx, rq)
+		switch r.kind {
+		case kCut:
+			s.notProbed(stage, groups[i+1:])
+			s.notProbed(stage, later...)
+			return false, false
+		case kProto:
+			s.out.AppendWarning("tls_protocol_error")
+			return false, true
+		case kFailed:
 			continue
 		}
+		resp := r.resp
 
 		if resp.AlertLevel != 0 {
 			// (2) Only if a single-group empty key_share probe returns illegal_parameter (47) or
 			// missing_extension (109), switch to single-group non-empty ephemeral key_share probes.
 			if resp.AlertDesc == 47 || resp.AlertDesc == 109 {
-				ok := p.probeGroupsNonEmptySingle(ctx, dial, target, out, groups[i:])
+				ok := s.probeGroupsNonEmptySingle(ctx, groups[i:], later)
 				return true, ok
 			}
+			s.recordAlert(rq, resp, r.retries)
 			continue
 		}
 
 		if resp.HandshakeVersion == VersionTLS13 && resp.SelectedGroup == g {
-			appendSupportedGroup(out.TLS, ToNamedGroupInfo(g, "TLS 1.3", groupDetectionMode(resp)))
+			appendSupportedGroup(s.out.TLS, ToNamedGroupInfo(g, "TLS 1.3", groupDetectionMode(resp)))
+			s.recordOK(stage, g, r.evidence, r.retries)
 		}
 	}
 	return false, true
 }
 
-func (p *Prober) probeGroupsNonEmptySingle(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult, groups []uint16) bool {
-	for _, g := range groups {
+func (s *scan) probeGroupsNonEmptySingle(ctx context.Context, groups []uint16, later [][]uint16) bool {
+	const stage = model.StageTLSGroups
+	for i, g := range groups {
 		if !SupportsNonEmptyKeyShare(g) {
-			out.AppendWarning("tls13_nonempty_keyshare_skipped_groups")
+			s.out.AppendWarning("tls13_nonempty_keyshare_skipped_groups")
 			continue
 		}
-		opts := HelloOptions{
-			Version:           VersionTLS13,
-			SNI:               target.SNI,
-			CipherSuites:      tls13SuiteIDs,
-			NamedGroups:       []uint16{g},
-			KeyShareGroup:     g,
-			IncludePQCSigAlgs: true,
+		rq := request{
+			stage:  stage,
+			groups: []uint16{g},
+			pq:     isPQGroup(g),
+			opts: HelloOptions{
+				Version:           VersionTLS13,
+				SNI:               s.target.SNI,
+				CipherSuites:      tls13SuiteIDs,
+				NamedGroups:       []uint16{g},
+				KeyShareGroup:     g,
+				IncludePQCSigAlgs: true,
+			},
 		}
-		resp, err := p.sendWireProbe(ctx, dial, target, opts, false)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				continue
-			}
-			if isWireProtocolErr(err) {
-				out.AppendWarning("tls_protocol_error")
-				return true
-			}
-			if reason, truncated := p.classifyProbeFailure(ctx, dial, target, out.TLS, err); truncated {
-				markTLSTruncated(out, "tls_groups", reason)
-				return false
-			}
+		r := s.run(ctx, rq)
+		switch r.kind {
+		case kCut:
+			s.notProbed(stage, groups[i+1:])
+			s.notProbed(stage, later...)
+			return false
+		case kProto:
+			s.out.AppendWarning("tls_protocol_error")
+			return true
+		case kFailed:
 			continue
 		}
+		resp := r.resp
 		if resp.AlertLevel != 0 {
+			s.recordAlert(rq, resp, r.retries)
 			continue
 		}
 		if resp.HandshakeVersion == VersionTLS13 && resp.SelectedGroup == g {
-			appendSupportedGroup(out.TLS, ToNamedGroupInfo(g, "TLS 1.3", groupDetectionMode(resp)))
+			appendSupportedGroup(s.out.TLS, ToNamedGroupInfo(g, "TLS 1.3", groupDetectionMode(resp)))
+			s.recordOK(stage, g, r.evidence, r.retries)
 		}
 	}
 	return true
 }
 
-func (p *Prober) runStage3(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult, needNonEmptyKeyShare bool) {
+func (s *scan) runStage3(ctx context.Context, needNonEmptyKeyShare bool) {
 	versions := []uint16{VersionTLS13, VersionTLS12, VersionTLS11, VersionTLS10}
 
-	tls13Groups := discoveredTLS13GroupIDs(out.TLS)
+	tls13Groups := discoveredTLS13GroupIDs(s.out.TLS)
 	if len(tls13Groups) == 0 {
 		tls13Groups = allTLS13GroupIDs()
 	}
@@ -436,7 +606,7 @@ func (p *Prober) runStage3(ctx context.Context, dial model.DialFunc, target mode
 			for len(remaining) > 0 {
 				opts := HelloOptions{
 					Version:      ver,
-					SNI:          target.SNI,
+					SNI:          s.target.SNI,
 					CipherSuites: remaining,
 				}
 				switch ver {
@@ -456,22 +626,19 @@ func (p *Prober) runStage3(ctx context.Context, dial model.DialFunc, target mode
 					opts.NamedGroups = classicalTLS1012CurveIDs
 				}
 
-				needCerts := ver <= VersionTLS12 && len(out.TLS.CertChain) == 0
-				resp, err := p.sendWireProbe(ctx, dial, target, opts, needCerts)
-				if err != nil {
-					if errors.Is(err, io.EOF) {
-						break
-					}
-					if isWireProtocolErr(err) {
-						out.AppendWarning("tls_protocol_error")
-						return
-					}
-					if reason, truncated := p.classifyProbeFailure(ctx, dial, target, out.TLS, err); truncated {
-						markTLSTruncated(out, "tls_ciphers", reason)
-						return
-					}
-					break
+				needCerts := ver <= VersionTLS12 && len(s.out.TLS.CertChain) == 0
+				r := s.run(ctx, request{stage: model.StageTLSCiphers, opts: opts, needCerts: needCerts})
+				switch r.kind {
+				case kCut:
+					return
+				case kProto:
+					s.out.AppendWarning("tls_protocol_error")
+					return
+				case kFailed:
+					remaining = nil
+					continue
 				}
+				resp := r.resp
 
 				if resp.AlertLevel != 0 {
 					break
@@ -487,11 +654,14 @@ func (p *Prober) runStage3(ctx context.Context, dial model.DialFunc, target mode
 					break
 				}
 
-				appendAcceptedVersion(out.TLS, verName)
-				appendAcceptedCipher(out.TLS, ToCipherSuiteInfo(resp.CipherSuite, verName))
+				if !slices.Contains(s.out.TLS.AcceptedVersions, verName) {
+					s.recordOK(model.StageTLSCiphers, 0, evidenceWith(r.retries, verName+" accepted"), r.retries)
+				}
+				appendAcceptedVersion(s.out.TLS, verName)
+				appendAcceptedCipher(s.out.TLS, ToCipherSuiteInfo(resp.CipherSuite, verName))
 
-				if needCerts && len(resp.RawCerts) > 0 && len(out.TLS.CertChain) == 0 {
-					populateCerts(out, resp.RawCerts, target.SNI, p.rootPool)
+				if needCerts && len(resp.RawCerts) > 0 && len(s.out.TLS.CertChain) == 0 {
+					populateCerts(s.out, resp.RawCerts, s.target.SNI, s.rootPool)
 				}
 
 				remaining = slices.Delete(remaining, idx, idx+1)
@@ -499,61 +669,7 @@ func (p *Prober) runStage3(ctx context.Context, dial model.DialFunc, target mode
 		}
 	}
 
-	out.TLS.CipherScanComplete = true
-}
-
-func (p *Prober) sendWireProbe(ctx context.Context, dial model.DialFunc, target model.Target, opts HelloOptions, needCerts bool) (ServerResponse, error) {
-	helloBytes, err := BuildClientHello(opts)
-	if err != nil {
-		return ServerResponse{}, err
-	}
-	conn, _, err := p.dialAndUpgrade(ctx, dial, target)
-	if err != nil {
-		return ServerResponse{}, err
-	}
-	defer conn.Close()
-
-	stopCancel := context.AfterFunc(ctx, func() {
-		_ = conn.SetDeadline(time.Now())
-	})
-	defer stopCancel()
-
-	if err := writeAll(conn, helloBytes); err != nil {
-		return ServerResponse{}, err
-	}
-	return ReadServerResponse(conn, opts.Version, needCerts)
-}
-
-func (p *Prober) classifyProbeFailure(ctx context.Context, dial model.DialFunc, target model.Target, tlsRes *model.TLSResult, err error) (string, bool) {
-	switch {
-	case errors.Is(err, starttls.ErrTransientThrottle):
-		return "rate_limited", true
-	case errors.Is(err, model.ErrProbeBudgetExceeded):
-		return "probe_budget", true
-	case errors.Is(err, model.ErrCircuitOpen):
-		return "circuit_open", true
-	case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) || isNetTimeout(err):
-		return "target_timeout", true
-	case isResetOrPipe(err):
-		// Verify legacy RST vs mid-scan throttling using a baseline TLS 1.2/1.3 control probe.
-		ctrlOpts := baselineControlHello(target.SNI, tlsRes)
-		ctrlResp, ctrlErr := p.sendWireProbe(ctx, dial, target, ctrlOpts, false)
-		if ctrlErr == nil && (ctrlResp.HandshakeVersion != 0 || ctrlResp.AlertLevel != 0) {
-			return "", false
-		}
-		if errors.Is(ctrlErr, model.ErrProbeBudgetExceeded) {
-			return "probe_budget", true
-		}
-		if errors.Is(ctrlErr, model.ErrCircuitOpen) {
-			return "circuit_open", true
-		}
-		if errors.Is(ctrlErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) || isNetTimeout(ctrlErr) {
-			return "target_timeout", true
-		}
-		return "rate_limited", true
-	default:
-		return "rate_limited", true
-	}
+	s.out.TLS.CipherScanComplete = true
 }
 
 func baselineControlHello(sni string, tlsRes *model.TLSResult) HelloOptions {
@@ -575,13 +691,6 @@ func baselineControlHello(sni string, tlsRes *model.TLSResult) HelloOptions {
 	}
 }
 
-func markTLSTruncated(out *model.EndpointResult, stage, reason string) {
-	out.ProbesTruncated = true
-	out.TruncatedStage = stage
-	out.TruncatedReason = reason
-	out.AppendWarning("rate_limited_or_truncated")
-}
-
 func classifyStage1Error(err error, stage string, ctx context.Context) *model.EndpointError {
 	if stage == "" {
 		stage = "tls_handshake"
@@ -591,7 +700,7 @@ func classifyStage1Error(err error, stage string, ctx context.Context) *model.En
 	case errors.Is(err, model.ErrCircuitOpen):
 		code = "circuit_open"
 	case errors.Is(err, model.ErrProbeBudgetExceeded):
-		code = "rate_limited"
+		code = "probe_budget"
 	case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) || isNetTimeout(err):
 		code = "timeout"
 	default:

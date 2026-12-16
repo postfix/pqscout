@@ -334,7 +334,7 @@ func TestProbe_ModernPQCHybridWithCookieAndInvalidKE(t *testing.T) {
 	})
 
 	var out model.EndpointResult
-	NewProber().Probe(context.Background(), makeUDPDial(addr, 500*time.Millisecond), model.Target{
+	fastProber(&sleepLog{}).Probe(context.Background(), makeUDPDial(addr, 500*time.Millisecond), model.Target{
 		Host:     "127.0.0.1",
 		Port:     500,
 		Protocol: model.ProtocolIKE,
@@ -386,7 +386,7 @@ func TestProbe_NATT_PurePQC_WeakClassical_And_IKEv1(t *testing.T) {
 	})
 
 	var out model.EndpointResult
-	NewProber().Probe(context.Background(), makeUDPDial(addr, 500*time.Millisecond), model.Target{
+	fastProber(&sleepLog{}).Probe(context.Background(), makeUDPDial(addr, 500*time.Millisecond), model.Target{
 		Host:     "127.0.0.1",
 		Port:     4500,
 		Protocol: model.ProtocolIKENATT,
@@ -422,7 +422,7 @@ func TestProbe_IKEv1OnlyGateway(t *testing.T) {
 	})
 
 	var out model.EndpointResult
-	NewProber().Probe(context.Background(), makeUDPDial(addr, 150*time.Millisecond), model.Target{
+	fastProber(&sleepLog{}).Probe(context.Background(), makeUDPDial(addr, 150*time.Millisecond), model.Target{
 		Host:     "127.0.0.1",
 		Port:     500,
 		Protocol: model.ProtocolIKE,
@@ -445,7 +445,7 @@ func TestProbe_TimeoutAndBudgetTruncation(t *testing.T) {
 	defer pc.Close()
 
 	var out model.EndpointResult
-	NewProber().Probe(context.Background(), makeUDPDial(pc.LocalAddr().String(), 80*time.Millisecond), model.Target{
+	fastProber(&sleepLog{}).Probe(context.Background(), makeUDPDial(pc.LocalAddr().String(), 80*time.Millisecond), model.Target{
 		Host:     "127.0.0.1",
 		Port:     500,
 		Protocol: model.ProtocolIKE,
@@ -471,7 +471,7 @@ func TestProbe_TimeoutAndBudgetTruncation(t *testing.T) {
 		return makeUDPDial(addr, 300*time.Millisecond)(ctx)
 	}
 	var truncOut model.EndpointResult
-	NewProber().Probe(context.Background(), limitedDial, model.Target{
+	fastProber(&sleepLog{}).Probe(context.Background(), limitedDial, model.Target{
 		Host:     "127.0.0.1",
 		Port:     500,
 		Protocol: model.ProtocolIKE,

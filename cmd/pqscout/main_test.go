@@ -402,8 +402,8 @@ func TestE2ELiveHybridTLS13PassAndOutputs(t *testing.T) {
 	if err := json.Unmarshal(jsonBytes, &rawMap); err != nil {
 		t.Fatalf("unmarshal raw json: %v", err)
 	}
-	if rawMap["schema_version"] != "1.0" {
-		t.Fatalf("schema_version = %v, want 1.0", rawMap["schema_version"])
+	if rawMap["schema_version"] != "1.1" {
+		t.Fatalf("schema_version = %v, want 1.1", rawMap["schema_version"])
 	}
 	summaryMap, ok := rawMap["summary"].(map[string]any)
 	if !ok {
@@ -646,7 +646,7 @@ func TestE2EErrorPrecedenceAndCancellation(t *testing.T) {
 	now := time.Now().UTC()
 	pki := generateTestPKI(t, "pqc.example.test", now.Add(-time.Hour), now.Add(365*24*time.Hour))
 
-	t.Run("error_exit_2_takes_precedence_over_policy_fail_1", func(t *testing.T) {
+	t.Run("unreachable_endpoint_does_not_mask_policy_fail_exit_1", func(t *testing.T) {
 		// 1) Policy-failing TLS 1.2 endpoint
 		failPort := startLoopbackTLS(t, &tls.Config{
 			Certificates: []tls.Certificate{pki.leafCert},
@@ -668,19 +668,19 @@ func TestE2EErrorPrecedenceAndCancellation(t *testing.T) {
 			fmt.Sprintf("tls://127.0.0.1:%d?sni=pqc.example.test", failPort),
 			fmt.Sprintf("tls://127.0.0.1:%d", closedPort),
 		}, &stdout, &stderr)
-		if code != 2 {
-			t.Fatalf("exit code = %d, want 2; stderr=%s", code, stderr.String())
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1 (unreachable never exits 2; policy fail wins); stderr=%s", code, stderr.String())
 		}
 		var rep model.ScanReport
 		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
 			t.Fatalf("json unmarshal: %v", err)
 		}
-		if rep.Summary.Total != 2 || rep.Summary.Errored != 1 {
+		if rep.Summary.Total != 2 || rep.Summary.Errored != 0 || rep.Summary.Unreachable != 1 || rep.Summary.Reachable != 1 {
 			t.Fatalf("unexpected summary: %+v", rep.Summary)
 		}
 	})
 
-	t.Run("truncated_probe_budget_exits_2", func(t *testing.T) {
+	t.Run("truncated_probe_budget_is_partial_and_known_failure_exits_1", func(t *testing.T) {
 		port := startLoopbackTLS(t, &tls.Config{
 			Certificates:     []tls.Certificate{pki.leafCert},
 			MinVersion:       tls.VersionTLS13,
@@ -694,15 +694,18 @@ func TestE2EErrorPrecedenceAndCancellation(t *testing.T) {
 			"--format", "json",
 			fmt.Sprintf("tls://127.0.0.1:%d?sni=pqc.example.test", port),
 		}, &stdout, &stderr)
-		if code != 2 {
-			t.Fatalf("exit code = %d, want 2; stderr=%s", code, stderr.String())
+		// Truncation no longer exits 2: the endpoint is class partial; with the legacy prober
+		// the incomplete PQ scan grades unknown, and a known fail/unknown still exits 1
+		// (exit 4 applies when the partial endpoint grades pass/warn).
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1; stderr=%s", code, stderr.String())
 		}
 		var rep model.ScanReport
 		if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
 			t.Fatalf("json unmarshal: %v", err)
 		}
-		if rep.Summary.Truncated != 1 {
-			t.Fatalf("Summary.Truncated = %d, want 1", rep.Summary.Truncated)
+		if rep.Summary.Truncated != 1 || rep.Summary.Partial != 1 || rep.Endpoints[0].TruncatedReason != string(model.ReasonProbeBudget) {
+			t.Fatalf("Summary.Truncated = %d Partial = %d reason = %q", rep.Summary.Truncated, rep.Summary.Partial, rep.Endpoints[0].TruncatedReason)
 		}
 	})
 

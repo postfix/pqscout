@@ -21,7 +21,7 @@
   - **IPsec VPN Gateways** (`ike://` UDP/500 & `ike-natt://` UDP/4500): Unauthenticated IKEv2 `IKE_SA_INIT` probing (with transparent RFC 7296 `COOKIE` and `INVALID_KE_PAYLOAD` retries), RFC 9370 `ADDKE1` / pure **ML-KEM-1024 / 768 / 512** detection, RFC 8784 `USE_PPK` detection, classical cipher/DH/PRF/integrity checks, and legacy **IKEv1** detection.
 - **Per-Platform Remediation Action Plans & Vendor Escalation**: Automatically generates prioritized (`P0-Critical` → `P3-Low`), step-by-step remediation instructions tailored to each platform (**Cloudflare**, **AWS CloudFront/ALB/API GW**, **GCP Cloud LB / GKE Gateway**, **Azure**, **Fastly/Akamai**, **Nginx**, **Apache**, **Tomcat/Jetty**, **Envoy**, **HAProxy**, **Caddy**, **IIS**, **OpenSSH**, **SMTP/IMAP/POP3/LDAP/FTP**, **IPsec IKEv2**, **OpenVPN**, **DTLS**), explicit **Contact Vendor** escalation advice for third-party SaaS endpoints (`GitHub`, `Salesforce`, `Zendesk`, `Okta`, `Google Workspace`, `Microsoft 365`, etc.), and **CA PQC readiness notes** per Certificate Authority.
 - **CA Issuer, Cloud/CDN/Gateway & Server Attribution**: Automatically extracts normalized Certificate Authority names (`DigiCert`, `Let's Encrypt`, `Google Trust Services`, `Sectigo`, `Amazon Trust Services`, internal CAs) so teams can verify CA PQC-issuance readiness; attributes IPs/CNAMEs/headers to **Cloudflare (CDN/WAF & Zero Trust Access/Tunnel/Gateway)**, **AWS (CloudFront / ALB / API Gateway / EC2)**, **GCP (Cloud LB / GKE Gateway / Cloud Run / GFE)**, **Azure**, **Fastly**, and **Akamai**; and identifies web/SSH server banners (`nginx`, `Apache`, `envoy`, `cloudflare`, `OpenSSH`, etc.).
-- **Executive HTML, Markdown, Table & JSON Reports**: Generates a self-contained single-page **HTML executive dashboard** (`--html-out` / `--format html`) with offline SVG charts (Risk donut, PQC compliance bars, CA Issuers, Cloud/CDN Providers, Servers), grouped **Remediation Action Plan** cards, and an interactive searchable, filterable, sortable grid with CSV export; concise `table`/`markdown` views; and complete `json` output (`schema_version: "1.0"`).
+- **Executive HTML, Markdown, Table & JSON Reports**: Generates a self-contained single-page **HTML executive dashboard** (`--html-out` / `--format html`) with offline SVG charts (Risk donut, PQC compliance bars, CA Issuers, Cloud/CDN Providers, Servers), grouped **Remediation Action Plan** cards, and an interactive searchable, filterable, sortable grid with CSV export; concise `table`/`markdown` views; and complete `json` output (`schema_version: "1.1"`).
 - **Native Domain Perimeter Discovery (`--domain`)**: Built-in pure-Go perimeter pipeline (uses `subfinder`/`dnsx` when installed with built-in CT + direct UDP DNS fallbacks, followed by a rate-limited TCP connect port scanner strictly on PQC ports — no `nmap -sV` network flooding and zero Python dependency).
 - **Safe at perimeter scale (thousands of hosts)**: Deduplicated DNS pre-resolution with direct UDP resolver bypass (never hangs `systemd-resolved`), IP-lane fairness (`<= 1` active target per IP), per-IP pacing, per-target probe budgets, and 3-strike dial circuit breakers.
 - **Zero external runtime dependencies**: Static `CGO_ENABLED=0` single binary — no Python, `openssl`, `nmap`, `sslyze`, or `ike-scan` required.
@@ -307,14 +307,14 @@ classical_hygiene:
 | `--ca-bundle` | `""` | PEM CA bundle replacing system roots for X.509 trust verification (`1 MiB` max). |
 | `--ehlo-host` | `pqscout.local` | FQDN sent in SMTP `EHLO` during STARTTLS upgrades. |
 | `--format` | `table` | Stdout format: `table`, `markdown`, `json`, or `html`. |
-| `--json-out` | `""` | Write canonical JSON (`schema_version: "1.0"`) report with full details to file. |
+| `--json-out` | `""` | Write canonical JSON (`schema_version: "1.1"`) report with full details to file. |
 | `--md-out` | `""` | Write Markdown summary report to file. |
 | `--html-out` | `""` | Write self-contained single-page executive HTML dashboard report to file. |
 | `--no-cloud-detect` | `false` | Disable Cloud/CDN/Gateway IP, CNAME, PTR, and HTTP header attribution. |
 | `--no-http-probe` | `false` | Disable the single non-redirecting `HEAD /` TLS probe used for gateway & web server header detection. |
 | `--concurrency` | `16` | Maximum concurrent worker goroutines (`> 0`; at most 1 active target per IP lane). |
 | `--per-host-delay` | `25ms` | Minimum delay between consecutive probes to the same resolved IP (`>= 0`). |
-| `--timeout` | `5s` | Absolute per-probe socket deadline (`> 0`). |
+| `--timeout` | `5s` | Absolute per-probe socket deadline (`> 0`); also the escalation base (5/10/20 s scale) for the tls, ssh, ike, dtls, openvpn and quic probers. |
 | `--target-timeout` | `60s` | Per-target wall-clock deadline starting upon IP-lane acquisition (`> 0`). |
 | `--max-probes-per-host` | `120` | Maximum probe connections per target (`> 0`). |
 | `--fail-on-warn` | `false` | Exit `1` when any endpoint's overall grade is `warn`. |
@@ -324,10 +324,130 @@ classical_hygiene:
 
 ## Exit Codes
 
-- **`0`**: All targets completed cleanly without transport/truncation errors and passed policy (`warn` allowed unless `--fail-on-warn` is set).
-- **`1`**: All targets completed cleanly, and at least one endpoint graded `fail`, `unknown`, or (`warn` with `--fail-on-warn`).
-- **`2`**: One or more targets encountered a transport/timeout/truncation error, or execution was cancelled by `SIGINT`/`SIGTERM` (takes precedence over `1`).
-- **`3`**: Invalid CLI flags, invalid/empty targets, unreadable CA/policy file, or output-file write error.
+Exit codes key on the endpoint class (see [Endpoint Classes](#endpoint-classes-and-probe-statuses)), never on the legacy `error` field, which stays populated for `n/a`, `unreachable`, and `unconfirmed` endpoints. Rules apply top to bottom; the first match wins.
+
+| Exit | Condition |
+| ---: | --- |
+| `2` | Any endpoint of class `errored`, or any `error` probe (including `partial` with reason `probe_error`); also cancellation by `SIGINT`/`SIGTERM`. Wins over everything. |
+| `1` | Else any `graded` or `partial` (with at least one ok probe) endpoint graded `fail` or `unknown`; a known failure is never masked by an incomplete scan. |
+| `1` | Else a `warn` grade on a `graded` or `partial` (ok >= 1) endpoint with `--fail-on-warn`. |
+| `4` | Else any `partial` endpoint (truncated or incomplete scan). A `partial` endpoint with no ok probe never takes the fail/warn/unknown branch. |
+| `2` | Else no reachable endpoint although targets were given (`no reachable endpoints`: for example a down VPN, or every endpoint `unreachable` or `unconfirmed`). |
+| `0` | Else (`n/a`, `unconfirmed`, `unreachable` endpoints do not fail the run when something else was reachable). |
+| `3` | Invalid CLI flags, invalid/empty targets, unreadable CA/policy file, or output-file write error. |
+
+---
+
+## Endpoint Classes and Probe Statuses
+
+Every endpoint (unit: host, port, transport, and SNI; TCP 443 and UDP 443 are two endpoints) falls in exactly one class, computed over its whole probe set (`probes[]`, which holds `stage`, optional `group`, `status`, `reason`, `evidence`). `ok_real` is the number of non-control `ok` probes. The rows are evaluated in this order and the first match wins:
+
+| # | Condition | Class (reason) |
+| ---: | --- | --- |
+| 1 | any `error` probe and `ok_real` = 0 | `errored` (grade `unknown`); no other status yields `errored` |
+| 2 | `ok_real` >= 1 and any `error` probe | `partial` (`probe_error`) |
+| 3 | `ok_real` = 0, throttle evidence, and a cut that ended the retries | `partial` (the cut's reason) |
+| 4 | `ok_real` >= 1 and a later `closed_by_peer` / unexpected reset | `partial` (`peer_closed_mid_scan`) |
+| 5 | `ok_real` >= 1 and any other cut (timeouts, budgets, throttle exhausted, circuit open, later `refused`) | `partial` (the cut's reason; `connect_lost` for `refused`) |
+| 6 | `ok_real` = 0, `refused` or connect timeout after an earlier reply/connect | `partial` (`connect_lost`) |
+| 7 | `ok_real` = 0, `refused` or connect timeout, no earlier reply/connect | `unreachable` |
+| 8 | `ok_real` = 0, UDP, no reply to any probe | `unconfirmed` ("inconclusive") |
+| 9 | `ok_real` = 0 and `unsupported` | `n/a` |
+| 10 | `ok_real` = 0 and `rejected` or `pq_intolerant` | `n/a` ("handshake rejected") |
+| 11 | `ok_real` = 0 and TCP `closed_by_peer` or TCP I/O timeout | `n/a` |
+| 12 | `ok_real` = 0 and any other non-ok status or cut | `n/a` |
+| 13 | `ok_real` >= 1, no cut, no `error` | `graded` |
+
+A *cut* is a stage ended early by timeout, budget exhaustion, throttle exhaustion, the circuit breaker, or `peer_closed_mid_scan`. A group skipped by a flag (`not_tested`) is not a cut; a group left unprobed by a cut is `not_probed`. Both contribute no findings. The closed list of throttle evidence is: SMTP/IMAP `421`/`BYE`; a `4xx` reply to STARTTLS; a reset/EOF after a passing control probe on the same lane; a non-TLS repeat that succeeds after a reset at the same stage; a PQ-offer reset with a passing control probe. A bare first reset or EOF is not evidence.
+
+**Statuses:** `ok`, `unsupported`, `rejected`, `throttled` (final status means retries were exhausted; a probe that recovered ends `ok` with the retry count in evidence), `closed_by_peer`, `refused` (TCP RST at connect, `ECONNREFUSED`, `ENETUNREACH`, `EHOSTUNREACH`, resolve failure), `timeout` (connect or I/O), `pq_intolerant`, `error` (protocol-parse and internal failures only). `partial` is an endpoint class and a reason, never a probe status.
+
+**Reasons** (`diagnostic.reason`, `truncated_reason`): `throttle_exhausted`, `io_timeout`, `connect_timeout`, `connect_lost`, `peer_closed_mid_scan`, `target_timeout`, `budget_exhausted`, `probe_budget`, `circuit_open`, `probe_error`, `handshake_rejected_unknown_cause`, `dns_error`, `unsupported_service`, `quic_detected`, `port_closed`, `silence`, `closed_by_peer`, `pq_intolerant`, `tls_alert`, `refused`, `unsupported`. Default reason per status when nothing more specific applies:
+
+| Status | Default reason |
+| --- | --- |
+| `rejected` | `handshake_rejected_unknown_cause` (or `tls_alert` for TLS/DTLS alerts) |
+| `unsupported` | `unsupported_service` |
+| `refused` | `refused` (`dns_error` for resolve failures) |
+| `closed_by_peer` | `closed_by_peer` |
+| `pq_intolerant` | `pq_intolerant` |
+| `throttled` | `throttle_exhausted` |
+| `timeout` | `io_timeout` or `connect_timeout` |
+| `error` | `probe_error` |
+| `ok` | (empty) |
+
+**Reachability** (`reachability`): TCP is `reachable` when the connection opens; connect-phase timeout or refusal is `unreachable`. UDP (IKE, OpenVPN, QUIC, DTLS) is `reachable` only after any reply; silence is `unconfirmed` ("inconclusive"). ICMP unreachable surfaces as `unreachable` through a connected UDP socket whose later read/write returns `ECONNREFUSED` (Linux behaviour; ICMP may be rate-limited or dropped, which degrades to `unconfirmed`) `[UNVERIFIED]`.
+
+**Counting identity:** `total = graded + errored + n/a + partial + unconfirmed + unreachable` and `reachable = graded + errored + n/a + partial`. `rejected`, `throttled`, and `pq_intolerant` are probe-level counts (final statuses only) outside the identity. The main view shows `total`, `reachable`, grade and risk counts, `partial`, and `errored` (only when above 0); `unreachable`, `unconfirmed`, and `n/a` counts appear only in the Diagnostics section.
+
+### Grading by class
+
+| Class / status | Effect |
+| --- | --- |
+| `graded` | policy grade from the probed data |
+| `partial`, ok >= 1 | policy grade of the data collected, flagged incomplete (`incomplete: true`, risk summary prefixed "Incomplete scan"); counted in `partial`, not in `Summary.Overall`; its risk level is kept and counted |
+| `partial`, ok = 0 | grade `unknown`, risk "incomplete", counted only in `partial` |
+| `n/a`, `unreachable`, `unconfirmed` | grade `n/a`, not graded, never in `Summary.Overall` |
+| `errored` | grade `unknown`, not in `Summary.Overall` |
+| `rejected` PQ group | non-PQ finding by default (see `treat_rejected_pq_group_as`) |
+| `pq_intolerant` | lacking PQ (graded; `ok_real` >= 1 required, otherwise row 10) |
+| `throttled` after exhaustion | `partial` (a display label only; feeds no compliance field) |
+| `not_probed` / `not_tested` | no finding; a fail or warn is driven only by probed data |
+
+Policy field `treat_rejected_pq_group_as` (`non_pq_finding` default, `warn`, `ignore`) sets how a PQ group the server rejected is graded; invalid values fail policy loading with exit `3`. When `warn` or `ignore` is active the report header shows the override. **`ignore` weakens a security finding**: a server that rejects every PQ group is then reported `n/a` for key exchange instead of `fail`.
+
+### Diagnostics
+
+The Diagnostics section (HTML section, table and Markdown block) lists every non-ok probe with its status, reason, and evidence (raw close code, TLS alert, banner line, retry count), plus the class counts that reconcile to the counting identity. When a Cloud/CDN provider was attributed, rows carry the note "result describes the edge, not the origin"; the absence of the note does not mean there is no WAF.
+
+### QUIC close-code mapping (target behaviour of the QUIC prober)
+
+| Observation | Status / class |
+| --- | --- |
+| completed handshake | `ok`, graded (a classical success never claims PQ is absent) |
+| CONNECTION_CLOSE `0x2` (CONNECTION_REFUSED) or INTERNAL_ERROR | throttle evidence: one retry after the quiet gap; persistent -> `rejected` (`n/a`) |
+| CONNECTION_CLOSE `0x100`-`0x1ff` (TLS alert = code - `0x100`, for example `0x128` = alert 40) | `rejected`, reason `handshake_rejected_unknown_cause`, raw code in evidence, `n/a`; alert 40 is low-information (RFC 9001 section 4.8) and is never worded "PQ rejected" or "HTTP/3 off" |
+| any other CONNECTION_CLOSE | `rejected`, raw code in evidence, `n/a` |
+| QUIC reply without completed handshake, Version Negotiation, Retry without follow-up, stateless reset | `unsupported` ("QUIC detected"), `n/a` |
+| silence | `timeout` (I/O), `unconfirmed` |
+| `ECONNREFUSED` | `refused`, `unreachable` ("port closed") |
+
+### Retry and timeout escalation (target behaviour of the probers)
+
+Probe timeouts escalate per failing probe: the initial attempt uses `--timeout` (5 s), retry 1 uses x2, retry 2 uses x4, each capped by the remaining `--target-timeout` (the hard cap). Waiting time (quiet gap of 2 s and full-jitter backoff, base 1 s) is budgeted at 50% of `--target-timeout`; probe I/O counts only against the hard cap. `partial` is reported only after the last step fails. Rate limits are never browser-impersonated.
+
+`--timeout` sets the escalation base (5/10/20 s scale) for the tls, ssh, ike, dtls, openvpn and quic probers. Every probe record in the JSON output carries `retries` (the number of retries that probe needed; `0` when none).
+
+**Decision for veto (TLS EOF / `close_notify`):** when a TLS offer ends in a clean close (`close_notify` or a non-reset EOF), the prober runs one immediate control probe with no quiet gap. If the control passes the offer is `rejected` (the peer is a TLS server that closed on this offer); if the control fails it is `closed_by_peer`. A reset (as opposed to a clean close) follows the quiet-gap ladder above.
+
+### Edge and WAF note
+
+At a CDN or WAF, results describe the edge, not the origin. HTTP/3 capability is configured per product; none of the rows below is used by any scanner behaviour, and no provider documentation link has been retrieved for them yet, so every row is unverified:
+
+| Provider | HTTP/3 capability (as recorded in the design checklist) | Documentation link and retrieval date |
+| --- | --- | --- |
+| Cloudflare | per zone | unverified |
+| Amazon CloudFront | per distribution, defaulting to HTTP/2 | unverified |
+| Fastly | per service | unverified |
+| Akamai | per property | unverified |
+| F5 | per virtual server | unverified |
+| Sucuri | automatic | unverified |
+| Imperva | unknown | unverified |
+
+For context, `testssl.sh` tolerates a limited number of socket and OpenSSL failures before aborting a check (`MAX_SOCKET_FAIL` and `MAX_OSSL_FAIL`, defaults of 2 `[UNVERIFIED]`).
+
+### Compatibility with schema 1.0
+
+`schema_version` is now `"1.1"`; reports of version 1.0 still parse (the new fields are additive). Consumer-visible changes:
+
+- New grade value `"n/a"` (per-dimension and overall) for `n/a`, `unreachable`, and `unconfirmed` endpoints.
+- New exit code `4` for `partial` endpoints; truncated endpoints no longer exit `2`.
+- Formerly errored `n/a`, `unreachable`, and `unconfirmed` endpoints (including old QUIC/UDP timeouts) now exit `0`; the legacy `error` object stays populated for them.
+- New exit `2` when no endpoint is reachable (including when every endpoint is `unconfirmed`).
+- `Summary.Errored` (`errored`) now counts only endpoints of class `errored`; new summary keys `reachable`, `graded`, `n_a`, `partial`, `unconfirmed`, `unreachable`, `rejected`, `throttled`, `pq_intolerant`.
+- New endpoint keys `endpoint_class`, `reachability`, `diagnostic`, `probes[]`; `truncated_*` stay populated for `partial` endpoints.
+- `rate_limited` is no longer emitted as a `truncated_reason` (replaced by `throttle_exhausted`), and the `rate_limited` error code is superseded by the `throttled` status.
+- Main-view summary lines show `total`, `reachable`, grade/risk counts, `partial`, and `errored` only when above 0; `Summary.Overall` and the dimension counts count only `graded` endpoints.
 
 ---
 

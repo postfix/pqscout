@@ -24,9 +24,36 @@ const (
 var (
 	// ErrSTARTTLSUnsupported indicates the server permanently lacks or refuses STARTTLS.
 	ErrSTARTTLSUnsupported = errors.New("starttls unsupported")
-	// ErrTransientThrottle indicates temporary rate-limiting, 4xx deferral, or mid-exchange reset.
+	// ErrTransientThrottle indicates throttle evidence: a 421/BYE reply or a 4xx reply to STARTTLS.
+	// A bare EOF or reset is not evidence; see ErrClosedByPeer.
 	ErrTransientThrottle = errors.New("starttls transient throttle")
+	// ErrClosedByPeer indicates the peer closed or reset the connection without any throttle reply.
+	ErrClosedByPeer = errors.New("peer closed the connection")
+	// ErrUnsupportedService indicates the peer does not speak the expected protocol
+	// (wrong-service or garbage banner).
+	ErrUnsupportedService = errors.New("not the expected service")
 )
+
+// throttleError is an ErrTransientThrottle that records which throttle evidence it is.
+type throttleError struct {
+	evidence model.ThrottleEvidence
+	msg      string
+}
+
+func (e *throttleError) Error() string { return "starttls transient throttle: " + e.msg }
+func (e *throttleError) Unwrap() error { return ErrTransientThrottle }
+
+func throttled(ev model.ThrottleEvidence, format string, args ...any) error {
+	return &throttleError{evidence: ev, msg: fmt.Sprintf(format, args...)}
+}
+
+// codeThrottle picks the evidence for an SMTP/FTP reply code: 421 is a goodbye, any other 4xx a deferral.
+func codeThrottle(code string) model.ThrottleEvidence {
+	if code == "421" {
+		return model.ThrottleBye421
+	}
+	return model.ThrottleStartTLS4xx
+}
 
 // Upgrade negotiates a plaintext STARTTLS upgrade on conn for the given protocol.
 func Upgrade(ctx context.Context, conn net.Conn, proto model.Protocol, ehloHost string) error {
@@ -73,10 +100,10 @@ func upgradeSMTP(ctx context.Context, conn net.Conn, ehloHost string) error {
 		return mapIOError(ctx, err)
 	}
 	if code == "421" || code == "454" {
-		return fmt.Errorf("%w: smtp greeting code %s", ErrTransientThrottle, code)
+		return throttled(model.ThrottleBye421, "smtp greeting code %s", code)
 	}
 	if code != "220" {
-		return fmt.Errorf("unexpected smtp greeting code %s", code)
+		return fmt.Errorf("%w: unexpected smtp greeting code %s", ErrUnsupportedService, code)
 	}
 
 	if err := writeAll(ctx, conn, "EHLO "+ehloHost+"\r\n"); err != nil {
@@ -88,7 +115,7 @@ func upgradeSMTP(ctx context.Context, conn net.Conn, ehloHost string) error {
 		return mapIOError(ctx, err)
 	}
 	if code == "421" || code == "454" {
-		return fmt.Errorf("%w: smtp ehlo code %s", ErrTransientThrottle, code)
+		return throttled(codeThrottle(code), "smtp ehlo code %s", code)
 	}
 	if code != "250" {
 		return fmt.Errorf("%w: smtp ehlo code %s", ErrSTARTTLSUnsupported, code)
@@ -119,7 +146,7 @@ func upgradeSMTP(ctx context.Context, conn net.Conn, ehloHost string) error {
 		return mapIOError(ctx, err)
 	}
 	if code == "421" || code == "454" {
-		return fmt.Errorf("%w: smtp starttls code %s", ErrTransientThrottle, code)
+		return throttled(codeThrottle(code), "smtp starttls code %s", code)
 	}
 	if code != "220" {
 		return fmt.Errorf("%w: smtp starttls rejected with %s", ErrSTARTTLSUnsupported, code)
@@ -133,17 +160,17 @@ func upgradeIMAP(ctx context.Context, conn net.Conn) error {
 		return mapIOError(ctx, err)
 	}
 	if !strings.HasPrefix(greeting, "* ") {
-		return fmt.Errorf("malformed imap greeting %q", greeting)
+		return fmt.Errorf("%w: malformed imap greeting %q", ErrUnsupportedService, greeting)
 	}
 	fields := strings.Fields(greeting[2:])
 	if len(fields) == 0 {
-		return fmt.Errorf("malformed imap greeting %q", greeting)
+		return fmt.Errorf("%w: malformed imap greeting %q", ErrUnsupportedService, greeting)
 	}
 	if strings.EqualFold(fields[0], "BYE") {
-		return fmt.Errorf("%w: imap greeting BYE", ErrTransientThrottle)
+		return throttled(model.ThrottleBye421, "imap greeting BYE")
 	}
 	if !strings.EqualFold(fields[0], "OK") {
-		return fmt.Errorf("unexpected imap greeting status %s", fields[0])
+		return fmt.Errorf("%w: unexpected imap greeting status %s", ErrUnsupportedService, fields[0])
 	}
 
 	if err := writeAll(ctx, conn, "a001 STARTTLS\r\n"); err != nil {
@@ -158,7 +185,7 @@ func upgradeIMAP(ctx context.Context, conn net.Conn) error {
 		if strings.HasPrefix(line, "* ") {
 			uf := strings.Fields(line[2:])
 			if len(uf) > 0 && strings.EqualFold(uf[0], "BYE") {
-				return fmt.Errorf("%w: imap untagged BYE", ErrTransientThrottle)
+				return throttled(model.ThrottleBye421, "imap untagged BYE")
 			}
 			continue
 		}
@@ -170,12 +197,12 @@ func upgradeIMAP(ctx context.Context, conn net.Conn) error {
 			case "NO", "BAD":
 				return fmt.Errorf("%w: imap starttls rejected (%s)", ErrSTARTTLSUnsupported, parts[1])
 			default:
-				return fmt.Errorf("unexpected imap tagged response %q", line)
+				return fmt.Errorf("%w: unexpected imap tagged response %q", ErrUnsupportedService, line)
 			}
 		}
-		return fmt.Errorf("malformed imap response %q", line)
+		return fmt.Errorf("%w: malformed imap response %q", ErrUnsupportedService, line)
 	}
-	return fmt.Errorf("imap response exceeds %d-line limit", maxBannerLines)
+	return fmt.Errorf("%w: imap response exceeds %d-line limit", ErrUnsupportedService, maxBannerLines)
 }
 
 func upgradePOP3(ctx context.Context, conn net.Conn) error {
@@ -184,7 +211,7 @@ func upgradePOP3(ctx context.Context, conn net.Conn) error {
 		return mapIOError(ctx, err)
 	}
 	if !hasPOP3Prefix(greeting, "+OK") {
-		return fmt.Errorf("unexpected pop3 greeting %q", greeting)
+		return fmt.Errorf("%w: unexpected pop3 greeting %q", ErrUnsupportedService, greeting)
 	}
 
 	if err := writeAll(ctx, conn, "STLS\r\n"); err != nil {
@@ -201,7 +228,7 @@ func upgradePOP3(ctx context.Context, conn net.Conn) error {
 	if hasPOP3Prefix(resp, "-ERR") {
 		return fmt.Errorf("%w: pop3 stls rejected: %s", ErrSTARTTLSUnsupported, resp)
 	}
-	return fmt.Errorf("unexpected pop3 stls response %q", resp)
+	return fmt.Errorf("%w: unexpected pop3 stls response %q", ErrUnsupportedService, resp)
 }
 
 func hasPOP3Prefix(line, prefix string) bool {
@@ -217,10 +244,10 @@ func upgradeFTP(ctx context.Context, conn net.Conn) error {
 		return mapIOError(ctx, err)
 	}
 	if code == "421" || code == "431" {
-		return fmt.Errorf("%w: ftp greeting code %s", ErrTransientThrottle, code)
+		return throttled(codeThrottle(code), "ftp greeting code %s", code)
 	}
 	if code != "220" {
-		return fmt.Errorf("unexpected ftp greeting code %s", code)
+		return fmt.Errorf("%w: unexpected ftp greeting code %s", ErrUnsupportedService, code)
 	}
 
 	if err := writeAll(ctx, conn, "AUTH TLS\r\n"); err != nil {
@@ -235,12 +262,12 @@ func upgradeFTP(ctx context.Context, conn net.Conn) error {
 		return nil
 	}
 	if code == "421" || code == "431" {
-		return fmt.Errorf("%w: ftp auth tls code %s", ErrTransientThrottle, code)
+		return throttled(codeThrottle(code), "ftp auth tls code %s", code)
 	}
 	if strings.HasPrefix(code, "5") {
 		return fmt.Errorf("%w: ftp auth tls rejected with %s", ErrSTARTTLSUnsupported, code)
 	}
-	return fmt.Errorf("unexpected ftp auth tls response code %s", code)
+	return fmt.Errorf("%w: unexpected ftp auth tls response code %s", ErrUnsupportedService, code)
 }
 
 var ldapStartTLSReq = func() []byte {
@@ -263,38 +290,38 @@ func upgradeLDAP(ctx context.Context, conn net.Conn) error {
 
 	msgIDVal, rest, err := readBERElement(msgBody, 0x02)
 	if err != nil {
-		return fmt.Errorf("malformed ldap messageID: %w", err)
+		return fmt.Errorf("%w: malformed ldap messageID: %w", ErrUnsupportedService, err)
 	}
 	msgID, err := decodeBERInt(msgIDVal)
 	if err != nil {
-		return fmt.Errorf("malformed ldap messageID value: %w", err)
+		return fmt.Errorf("%w: malformed ldap messageID value: %w", ErrUnsupportedService, err)
 	}
 	if msgID != 1 {
-		return fmt.Errorf("unexpected ldap messageID %d", msgID)
+		return fmt.Errorf("%w: unexpected ldap messageID %d", ErrUnsupportedService, msgID)
 	}
 
 	extRespBody, _, err := readBERElement(rest, 0x78)
 	if err != nil {
-		return fmt.Errorf("malformed ldap ExtendedResponse: %w", err)
+		return fmt.Errorf("%w: malformed ldap ExtendedResponse: %w", ErrUnsupportedService, err)
 	}
 
 	resCodeVal, rem, err := readBERElement(extRespBody, 0x0a)
 	if err != nil {
-		return fmt.Errorf("malformed ldap resultCode: %w", err)
+		return fmt.Errorf("%w: malformed ldap resultCode: %w", ErrUnsupportedService, err)
 	}
 	resCode, err := decodeBERInt(resCodeVal)
 	if err != nil {
-		return fmt.Errorf("malformed ldap resultCode value: %w", err)
+		return fmt.Errorf("%w: malformed ldap resultCode value: %w", ErrUnsupportedService, err)
 	}
 
 	// RFC 4511 ExtendedResponse requires matchedDN (OCTET STRING) and diagnosticMessage (OCTET STRING).
 	_, rem, err = readBERElement(rem, 0x04)
 	if err != nil {
-		return fmt.Errorf("malformed ldap matchedDN: %w", err)
+		return fmt.Errorf("%w: malformed ldap matchedDN: %w", ErrUnsupportedService, err)
 	}
 	diagBytes, _, err := readBERElement(rem, 0x04)
 	if err != nil {
-		return fmt.Errorf("malformed ldap diagnosticMessage: %w", err)
+		return fmt.Errorf("%w: malformed ldap diagnosticMessage: %w", ErrUnsupportedService, err)
 	}
 
 	if resCode == 0 {
@@ -310,7 +337,7 @@ func readBoundedBERMessage(r io.Reader, maxBytes int) ([]byte, error) {
 		return nil, err
 	}
 	if header[0] != 0x30 {
-		return nil, fmt.Errorf("malformed ldap outer tag 0x%02x, want 0x30", header[0])
+		return nil, fmt.Errorf("%w: malformed ldap outer tag 0x%02x, want 0x30", ErrUnsupportedService, header[0])
 	}
 
 	totalHeader := 2
@@ -320,11 +347,11 @@ func readBoundedBERMessage(r io.Reader, maxBytes int) ([]byte, error) {
 		payloadLen = int(lenByte)
 	} else {
 		if lenByte == 0x80 {
-			return nil, errors.New("malformed ldap ber: indefinite length not permitted")
+			return nil, fmt.Errorf("%w: malformed ldap ber: indefinite length not permitted", ErrUnsupportedService)
 		}
 		numLenBytes := int(lenByte & 0x7f)
 		if numLenBytes > 4 {
-			return nil, fmt.Errorf("ldap ber length exceeds %d-byte cap", maxBytes)
+			return nil, fmt.Errorf("%w: ldap ber length exceeds %d-byte cap", ErrUnsupportedService, maxBytes)
 		}
 		var lenBuf [4]byte
 		if _, err := io.ReadFull(r, lenBuf[:numLenBytes]); err != nil {
@@ -334,13 +361,13 @@ func readBoundedBERMessage(r io.Reader, maxBytes int) ([]byte, error) {
 		for i := 0; i < numLenBytes; i++ {
 			payloadLen = (payloadLen << 8) | int(lenBuf[i])
 			if totalHeader+payloadLen > maxBytes {
-				return nil, fmt.Errorf("ldap ber message exceeds %d-byte cap", maxBytes)
+				return nil, fmt.Errorf("%w: ldap ber message exceeds %d-byte cap", ErrUnsupportedService, maxBytes)
 			}
 		}
 	}
 
 	if totalHeader+payloadLen > maxBytes {
-		return nil, fmt.Errorf("ldap ber message exceeds %d-byte cap", maxBytes)
+		return nil, fmt.Errorf("%w: ldap ber message exceeds %d-byte cap", ErrUnsupportedService, maxBytes)
 	}
 	payload := make([]byte, payloadLen)
 	if _, err := io.ReadFull(r, payload); err != nil {
@@ -354,7 +381,7 @@ func readBERElement(data []byte, wantTag byte) ([]byte, []byte, error) {
 		return nil, nil, io.ErrUnexpectedEOF
 	}
 	if data[0] != wantTag {
-		return nil, nil, fmt.Errorf("unexpected tag 0x%02x, want 0x%02x", data[0], wantTag)
+		return nil, nil, fmt.Errorf("%w: unexpected tag 0x%02x, want 0x%02x", ErrUnsupportedService, data[0], wantTag)
 	}
 	pos := 1
 	lenByte := data[pos]
@@ -364,7 +391,7 @@ func readBERElement(data []byte, wantTag byte) ([]byte, []byte, error) {
 		length = int(lenByte)
 	} else {
 		if lenByte == 0x80 {
-			return nil, nil, errors.New("indefinite BER length not permitted")
+			return nil, nil, fmt.Errorf("%w: indefinite BER length not permitted", ErrUnsupportedService)
 		}
 		numLenBytes := int(lenByte & 0x7f)
 		if numLenBytes > 4 || pos+numLenBytes > len(data) {
@@ -414,7 +441,7 @@ func mapIOError(ctx context.Context, err error) error {
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
-		return fmt.Errorf("%w: %v", ErrTransientThrottle, err)
+		return fmt.Errorf("%w: %w", ErrClosedByPeer, err)
 	}
 	return err
 }
@@ -425,7 +452,7 @@ func readCodeReply(ctx context.Context, conn net.Conn) (string, []string, error)
 		return "", nil, err
 	}
 	if len(first) < 3 || !isThreeDigits(first[:3]) {
-		return "", nil, fmt.Errorf("malformed status line %q", first)
+		return "", nil, fmt.Errorf("%w: malformed status line %q", ErrUnsupportedService, first)
 	}
 	code := first[:3]
 	lines := []string{first}
@@ -433,7 +460,7 @@ func readCodeReply(ctx context.Context, conn net.Conn) (string, []string, error)
 		return code, lines, nil
 	}
 	if first[3] != '-' {
-		return "", nil, fmt.Errorf("malformed status separator in %q", first)
+		return "", nil, fmt.Errorf("%w: malformed status separator in %q", ErrUnsupportedService, first)
 	}
 	for len(lines) < maxBannerLines {
 		line, err := readLine(ctx, conn)
@@ -445,7 +472,7 @@ func readCodeReply(ctx context.Context, conn net.Conn) (string, []string, error)
 			return code, lines, nil
 		}
 	}
-	return "", nil, fmt.Errorf("response exceeds %d-line limit", maxBannerLines)
+	return "", nil, fmt.Errorf("%w: response exceeds %d-line limit", ErrUnsupportedService, maxBannerLines)
 }
 
 func isThreeDigits(s string) bool {
@@ -464,7 +491,7 @@ func readLine(ctx context.Context, r io.Reader) (string, error) {
 		if n > 0 {
 			b := buf[0]
 			if len(line)+1 > maxLineBytes {
-				return "", fmt.Errorf("line exceeds %d-byte limit", maxLineBytes)
+				return "", fmt.Errorf("%w: line exceeds %d-byte limit", ErrUnsupportedService, maxLineBytes)
 			}
 			line = append(line, b)
 			if b == '\n' {

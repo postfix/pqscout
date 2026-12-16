@@ -21,7 +21,52 @@ const (
 var (
 	errInvalidQUICPacket = errors.New("invalid QUIC packet")
 	errQUICClose         = errors.New("peer sent CONNECTION_CLOSE")
+	// Peer answered at the QUIC level but no handshake completed: all map to "QUIC detected".
+	errQUICVersionNeg     = errors.New("version negotiation without QUIC v1")
+	errQUICStatelessReset = errors.New("stateless reset")
+	errQUICNoHandshake    = errors.New("QUIC reply without a completed handshake")
 )
+
+// quicCloseError is a received CONNECTION_CLOSE frame. app is true for the
+// application variant (0x1d), whose code space is not the transport/TLS one.
+type quicCloseError struct {
+	code   uint64
+	app    bool
+	reason string
+}
+
+func (e *quicCloseError) Unwrap() error { return errQUICClose }
+
+func (e *quicCloseError) Error() string { return errQUICClose.Error() + ": " + e.evidence() }
+
+// throttle reports the transport codes that rate-limiting servers use:
+// INTERNAL_ERROR (0x1) and CONNECTION_REFUSED (0x2).
+func (e *quicCloseError) throttle() bool { return !e.app && (e.code == 0x1 || e.code == 0x2) }
+
+// evidence is the raw code, decoded only as far as RFC 9000/9001 allow: transport
+// codes 0x100-0x1ff are TLS alerts (code-0x100). Alert 40 is low-information
+// (RFC 9001 sec 4.8), so no cause is inferred from it.
+func (e *quicCloseError) evidence() string {
+	s := fmt.Sprintf("CONNECTION_CLOSE code=0x%x", e.code)
+	switch {
+	case e.app:
+		s = fmt.Sprintf("CONNECTION_CLOSE application code=0x%x", e.code)
+	case e.code >= 0x100 && e.code <= 0x1ff:
+		s += fmt.Sprintf(" (TLS alert %d)", e.code-0x100)
+	default:
+		if n, ok := map[uint64]string{0x1: "INTERNAL_ERROR", 0x2: "CONNECTION_REFUSED", 0xa: "PROTOCOL_VIOLATION", 0xb: "INVALID_TOKEN"}[e.code]; ok {
+			s += " (" + n + ")"
+		}
+	}
+	if e.reason != "" {
+		r := e.reason
+		if len(r) > 80 {
+			r = r[:80]
+		}
+		s += fmt.Sprintf(" reason=%q", r)
+	}
+	return s
+}
 
 func appendVarint(dst []byte, v uint64) []byte {
 	switch {
@@ -299,6 +344,7 @@ type parsedFrames struct {
 	ackEliciting  bool
 	closed        bool
 	closeCode     uint64
+	closeApp      bool // CONNECTION_CLOSE type 0x1d (application error code)
 	closeReason   string
 	handshakeDone bool
 }
@@ -410,6 +456,7 @@ func parseQUICFrames(payload []byte) (parsedFrames, error) {
 			}
 			res.closed = true
 			res.closeCode = errCode
+			res.closeApp = ft == 0x1d
 			res.closeReason = string(payload[off : off+int(rLen)])
 			off += int(rLen)
 		case 0x1e: // HANDSHAKE_DONE

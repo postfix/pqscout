@@ -295,7 +295,7 @@ func TestPhase1BoundsAndErrors(t *testing.T) {
 			wantCode string
 		}{
 			{"circuit_open", model.ErrCircuitOpen, "circuit_open"},
-			{"budget_exceeded", model.ErrProbeBudgetExceeded, "rate_limited"},
+			{"budget_exceeded", model.ErrProbeBudgetExceeded, ""}, // a cut: no legacy error, a probe_budget record instead
 			{"timeout", context.DeadlineExceeded, "timeout"},
 			{"op_error", &net.OpError{Op: "dial", Net: "tcp", Err: io.EOF}, "dial_error"},
 		}
@@ -305,6 +305,12 @@ func TestPhase1BoundsAndErrors(t *testing.T) {
 				NewProber().Probe(context.Background(), func(ctx context.Context) (net.Conn, error) {
 					return nil, tc.err
 				}, model.Target{Host: "127.0.0.1", Port: 22, Protocol: model.ProtocolSSH}, &out)
+				if tc.wantCode == "" {
+					if out.Error != nil || len(out.Probes) != 1 || out.Probes[0].Reason != model.ReasonProbeBudget {
+						t.Fatalf("Error = %+v probes = %+v, want probe_budget record only", out.Error, out.Probes)
+					}
+					return
+				}
 				if out.Error == nil || out.Error.Code != tc.wantCode || out.Error.Stage != "ssh_kexinit" {
 					t.Fatalf("Error = %+v, want Code=%q Stage=ssh_kexinit", out.Error, tc.wantCode)
 				}
@@ -1048,8 +1054,8 @@ func TestPhase2TruncationAndCancellation(t *testing.T) {
 		if !out.ProbesTruncated || out.TruncatedStage != "ssh_hostkeys" || out.TruncatedReason != "probe_budget" {
 			t.Fatalf("truncation = (%v, %q, %q), want (true, ssh_hostkeys, probe_budget)", out.ProbesTruncated, out.TruncatedStage, out.TruncatedReason)
 		}
-		if !hasWarning(out.Warnings, "rate_limited_or_truncated") {
-			t.Fatalf("missing rate_limited_or_truncated in %v", out.Warnings)
+		if !hasWarning(out.Warnings, "partial:probe_budget") {
+			t.Fatalf("missing partial warning in %v", out.Warnings)
 		}
 		if len(out.SSH.HostKeys) != 1 || out.SSH.HostKeys[0].KeyType != "RSA" {
 			t.Fatalf("expected 1 preserved RSA host key, got %+v", out.SSH.HostKeys)
@@ -1073,8 +1079,8 @@ func TestPhase2TruncationAndCancellation(t *testing.T) {
 		if out.Error != nil || !out.ProbesTruncated || out.TruncatedStage != "ssh_hostkeys" || out.TruncatedReason != "circuit_open" {
 			t.Fatalf("got Error=%+v Truncated=(%v,%q,%q)", out.Error, out.ProbesTruncated, out.TruncatedStage, out.TruncatedReason)
 		}
-		if !hasWarning(out.Warnings, "rate_limited_or_truncated") {
-			t.Fatalf("missing rate_limited_or_truncated in %v", out.Warnings)
+		if !hasWarning(out.Warnings, "partial:circuit_open") {
+			t.Fatalf("missing partial warning in %v", out.Warnings)
 		}
 	})
 
@@ -1095,14 +1101,14 @@ func TestPhase2TruncationAndCancellation(t *testing.T) {
 		if out.Error != nil || !out.ProbesTruncated || out.TruncatedStage != "ssh_hostkeys" || out.TruncatedReason != "target_timeout" {
 			t.Fatalf("got Error=%+v Truncated=(%v,%q,%q)", out.Error, out.ProbesTruncated, out.TruncatedStage, out.TruncatedReason)
 		}
-		if !hasWarning(out.Warnings, "rate_limited_or_truncated") {
-			t.Fatalf("missing rate_limited_or_truncated in %v", out.Warnings)
+		if !hasWarning(out.Warnings, "partial:target_timeout") {
+			t.Fatalf("missing partial warning in %v", out.Warnings)
 		}
 	})
 
-	t.Run("rate_limited_mid_phase2_drop_before_kexinit", func(t *testing.T) {
+	t.Run("throttle_exhausted_mid_phase2_drop_before_kexinit", func(t *testing.T) {
 		dial, cleanup := setupBaseServer(t, func(attempt int32, conn net.Conn) bool {
-			if attempt == 2 {
+			if attempt >= 2 {
 				// Simulate MaxStartups drop right after banner before sending KEXINIT
 				_, _ = io.WriteString(conn, "SSH-2.0-TruncTest\r\n")
 				return false
@@ -1112,12 +1118,13 @@ func TestPhase2TruncationAndCancellation(t *testing.T) {
 		defer cleanup()
 
 		var out model.EndpointResult
-		NewProber().Probe(context.Background(), dial, model.Target{Host: "127.0.0.1", Port: 22, Protocol: model.ProtocolSSH}, &out)
-		if out.Error != nil || !out.ProbesTruncated || out.TruncatedStage != "ssh_hostkeys" || out.TruncatedReason != "rate_limited" {
+		var sl sleepLog
+		fastProber(&sl).Probe(context.Background(), dial, model.Target{Host: "127.0.0.1", Port: 22, Protocol: model.ProtocolSSH}, &out)
+		if out.Error != nil || !out.ProbesTruncated || out.TruncatedStage != "ssh_hostkeys" || out.TruncatedReason != "throttle_exhausted" {
 			t.Fatalf("got Error=%+v Truncated=(%v,%q,%q)", out.Error, out.ProbesTruncated, out.TruncatedStage, out.TruncatedReason)
 		}
-		if !hasWarning(out.Warnings, "rate_limited_or_truncated") {
-			t.Fatalf("missing rate_limited_or_truncated in %v", out.Warnings)
+		if !hasWarning(out.Warnings, "partial:throttle_exhausted") {
+			t.Fatalf("missing partial warning in %v", out.Warnings)
 		}
 	})
 }

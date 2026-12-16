@@ -318,7 +318,7 @@ func TestProbe_OpenVPNTimeoutMentionsTLSAuth(t *testing.T) {
 	defer pc.Close()
 
 	var out model.EndpointResult
-	NewProber(nil).Probe(context.Background(), makeDial("udp", pc.LocalAddr().String(), 80*time.Millisecond), model.Target{
+	fastProber(&sleepLog{}).Probe(context.Background(), makeDial("udp", pc.LocalAddr().String(), 80*time.Millisecond), model.Target{
 		Host:     "127.0.0.1",
 		Port:     1194,
 		Protocol: model.ProtocolOpenVPN,

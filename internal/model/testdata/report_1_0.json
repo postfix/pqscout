@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "scan_metadata": {"tool_version": "dev", "scanned_at": "2026-12-10T19:49:19Z", "duration_ms": 1000, "policy_name": "nist", "policy_base": "nist", "targets_total": 3},
+  "summary": {"total": 3, "errored": 1, "truncated": 1,
+    "risk": {"critical": 0, "high": 1, "low": 1, "medium": 0, "unknown": 1},
+    "overall": {"fail": 1, "pass": 1, "unknown": 1, "warn": 0},
+    "kex_hndl": {"fail": 1, "pass": 1, "unknown": 1, "warn": 0},
+    "auth_lifetime": {"fail": 0, "pass": 2, "unknown": 1, "warn": 0},
+    "classical_hygiene": {"fail": 0, "pass": 2, "unknown": 1, "warn": 0}},
+  "endpoints": [
+    {"target": {"host": "a.example.com", "port": 443, "protocol": "tls", "source": "cli"}, "scanned_at": "2026-12-10T19:49:19Z", "duration_ms": 10, "probes_sent": 3,
+     "grade": {"overall": "pass", "risk": {"score": 5, "level": "low", "summary": "ok"}, "kex_hndl": {"status": "pass"}, "auth_lifetime": {"status": "pass"}, "classical_hygiene": {"status": "pass"}}},
+    {"target": {"host": "b.example.com", "port": 443, "protocol": "tls", "source": "cli"}, "scanned_at": "2026-12-10T19:49:19Z", "duration_ms": 10, "probes_sent": 1,
+     "error": {"code": "timeout", "stage": "tls_handshake", "message": "i/o timeout"},
+     "grade": {"overall": "unknown", "risk": {"score": -1, "level": "unknown", "summary": "failed"}, "kex_hndl": {"status": "unknown"}, "auth_lifetime": {"status": "unknown"}, "classical_hygiene": {"status": "unknown"}}},
+    {"target": {"host": "c.example.com", "port": 22, "protocol": "ssh", "source": "cli"}, "scanned_at": "2026-12-10T19:49:19Z", "duration_ms": 10, "probes_sent": 5,
+     "probes_truncated": true, "truncated_stage": "ssh_hostkeys", "truncated_reason": "rate_limited",
+     "grade": {"overall": "fail", "risk": {"score": 60, "level": "high", "summary": "bad"}, "kex_hndl": {"status": "fail"}, "auth_lifetime": {"status": "pass"}, "classical_hygiene": {"status": "pass"}}}
+  ]
+}

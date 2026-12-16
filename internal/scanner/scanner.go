@@ -457,6 +457,10 @@ func (r *Runner) scheduleAndRun(ctx context.Context, targets []model.Target, res
 				Stage:   "resolve",
 				Message: ctx.Err().Error(),
 			}
+			results[rt.index].Probes = append(results[rt.index].Probes, model.ProbeRecord{
+				Stage: model.StageResolve, Status: model.StatusTimeout, Reason: model.ReasonTargetTimeout,
+				Evidence: ctx.Err().Error(),
+			})
 		}
 		if completed != nil && len(unstarted) > 0 {
 			completed.Add(int64(len(unstarted)))
@@ -602,7 +606,8 @@ func (pd *pacedDialer) forTarget(target model.Target, candidateIPs []netip.Addr,
 			return nil, err
 		}
 
-		if out.ProbesSent >= pd.cfg.MaxProbesPerHost {
+		retry := IsRetry(ctx)
+		if !retry && out.ProbesSent >= pd.cfg.MaxProbesPerHost {
 			return nil, model.ErrProbeBudgetExceeded
 		}
 
@@ -628,7 +633,9 @@ func (pd *pacedDialer) forTarget(target model.Target, candidateIPs []netip.Addr,
 			return nil, err
 		}
 
-		out.ProbesSent++
+		if !retry {
+			out.ProbesSent++
+		}
 
 		dialCtx, cancel := context.WithTimeout(ctx, pd.cfg.ProbeTimeout)
 		defer cancel()
@@ -768,6 +775,13 @@ func (r *Runner) preResolve(ctx context.Context, targets []model.Target, results
 						}
 						scannedAt := start.UTC()
 						durMS := time.Since(start).Milliseconds()
+						status, reason := model.StatusRefused, model.ReasonDNSError
+						if err != nil {
+							// A resolver failure is never an internal error.
+							if st, rs := model.ClassifyDialError(err); st != model.StatusError {
+								status, reason = st, rs
+							}
+						}
 						for _, idx := range grp.indices {
 							results[idx].ScannedAt = scannedAt
 							results[idx].DurationMS = durMS
@@ -776,6 +790,9 @@ func (r *Runner) preResolve(ctx context.Context, targets []model.Target, results
 								Stage:   "resolve",
 								Message: msg,
 							}
+							results[idx].Probes = append(results[idx].Probes, model.ProbeRecord{
+								Stage: model.StageResolve, Status: status, Reason: reason, Evidence: msg,
+							})
 						}
 						if completed != nil {
 							completed.Add(int64(len(grp.indices)))
@@ -807,8 +824,9 @@ func (r *Runner) preResolve(ctx context.Context, targets []model.Target, results
 	for i, o := range outcomes {
 		if o.ok {
 			resolved = append(resolved, resolvedTarget{
-				index:        i,
-				laneKey:      o.laneKey,
+				index: i,
+				// The lane is IP set plus port: a retry backoff holds only its own port.
+				laneKey:      o.laneKey + "|" + strconv.Itoa(targets[i].Port),
 				candidateIPs: o.candidateIPs,
 			})
 		}
@@ -838,4 +856,17 @@ func joinIPs(addrs []netip.Addr) string {
 		parts[i] = a.String()
 	}
 	return strings.Join(parts, ",")
+}
+
+type retryKey struct{}
+
+// WithRetry marks ctx so that dials made with it are retry dials (control probes,
+// repeated offers). They are paced like any dial but are not counted in
+// ProbesSent and are exempt from MaxProbesPerHost.
+func WithRetry(ctx context.Context) context.Context { return context.WithValue(ctx, retryKey{}, true) }
+
+// IsRetry reports whether ctx was marked with WithRetry.
+func IsRetry(ctx context.Context) bool {
+	v, _ := ctx.Value(retryKey{}).(bool)
+	return v
 }

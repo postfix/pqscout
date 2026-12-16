@@ -6,16 +6,26 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/postfix/pqscout/internal/model"
+	"github.com/postfix/pqscout/internal/starttls/retry"
 )
 
 // Prober probes IPsec IKEv2 (RFC 7296 / RFC 9370 ML-KEM / RFC 8784 PPK) and legacy IKEv1
 // endpoints over UDP/500 or NAT-T UDP/4500.
-type Prober struct{}
+type Prober struct {
+	// Env supplies the clock and jitter of the silence-retry procedure; the zero value is production.
+	Env retry.Env
+}
 
 func NewProber() *Prober {
 	return &Prober{}
+}
+
+// SetProbeTimeout sets the base timeout the retry escalation (x2, x4) starts from; it follows --timeout.
+func (p *Prober) SetProbeTimeout(d time.Duration) {
+	p.Env.Base = d
 }
 
 func (p *Prober) Probe(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult) {
@@ -41,31 +51,50 @@ func (p *Prober) Probe(ctx context.Context, dial model.DialFunc, target model.Ta
 		},
 	}
 
-	resp, stage1Err := exchangeIKEv2(ctx, dial, natT, ikev2InitOpts{
-		proposals:      baseProposals,
-		keGroup:        keECP256,
-		includeIntExch: true,
-		includeUsePPK:  true,
+	// UDP silence is retried once at the escalated timeout after the quiet gap; a refusal
+	// (ICMP unreachable seen as ECONNREFUSED on the connected socket) is final.
+	var (
+		resp      *ikev2Response
+		attemptEr error
+	)
+	oc, stage1Err := p.Env.NewSession(ctx).Run(ctx, retry.Opts{UDP: true}, func(actx context.Context, timeout time.Duration) error {
+		resp, attemptEr = exchangeIKEv2(retry.WithTimeout(actx, timeout), dial, natT, ikev2InitOpts{
+			proposals:      baseProposals,
+			keGroup:        keECP256,
+			includeIntExch: true,
+			includeUsePPK:  true,
+		})
+		return attemptEr
 	})
+	if stage1Err == nil && oc.Status != model.StatusOK {
+		stage1Err = attemptEr // silence or refusal after the procedure
+	}
 
 	if stage1Err != nil {
-		// If IKEv2 got no reply (timeout/unreachable), still check for an IKEv1-only VPN gateway
-		// unless the probe budget/circuit/context already stopped us.
-		if !isTruncationErr(ctx, stage1Err) {
+		// If IKEv2 got no reply (timeout), still check for an IKEv1-only VPN gateway
+		// unless the probe budget/circuit/context already stopped us or the port is closed.
+		if !isTruncationErr(ctx, stage1Err) && oc.Status != model.StatusRefused {
 			v1OK, _ := probeIKEv1(ctx, dial, natT)
 			if v1OK {
 				res.IKEv1Supported = true
 				res.AcceptedVersions = []string{"IKEv1"}
 				res.PQCScanComplete = true
 				res.ClassicalScanComplete = true
+				out.Probes = append(out.Probes, model.ProbeRecord{Stage: "ike_v1", Status: model.StatusOK, Connected: true})
 				out.IKE = res
 				return
 			}
 		}
 
+		if oc.Status == model.StatusOK || oc.Status == "" {
+			out.Probes = append(out.Probes, failureRecord(ctx, model.StageIKEInit, stage1Err))
+		} else {
+			out.Probes = append(out.Probes, oc.Record(model.StageIKEInit))
+		}
 		out.Error = classifyIKEError(ctx, "ike_init", stage1Err)
 		return
 	}
+	out.Probes = append(out.Probes, stage1Record(resp, oc))
 
 	res.IKEv2Supported = true
 	res.AcceptedVersions = append(res.AcceptedVersions, "IKEv2")
@@ -101,6 +130,21 @@ func (p *Prober) Probe(ctx context.Context, dial model.DialFunc, target model.Ta
 	}
 
 	out.IKE = res
+}
+
+// stage1Record is the ike_init probe for a peer that answered: ok with an SA, rejected with a
+// NO_PROPOSAL_CHOSEN or unresolved INVALID_KE_PAYLOAD notify.
+func stage1Record(resp *ikev2Response, oc retry.Outcome) model.ProbeRecord {
+	rec := oc.Record(model.StageIKEInit)
+	rec.Connected = true
+	switch {
+	case resp.hasSA:
+	case resp.noProposalChosen:
+		rec.Status, rec.Reason, rec.Evidence = model.StatusRejected, model.ReasonHandshakeRejectedUnknownCause, "NO_PROPOSAL_CHOSEN"
+	case resp.hasInvalidKE:
+		rec.Status, rec.Reason, rec.Evidence = model.StatusRejected, model.ReasonHandshakeRejectedUnknownCause, "INVALID_KE_PAYLOAD"
+	}
+	return rec
 }
 
 func (p *Prober) probePQCKEX(ctx context.Context, dial model.DialFunc, natT bool, res *model.IKEResult, out *model.EndpointResult) bool {
@@ -428,6 +472,7 @@ func sendRecvUDP(ctx context.Context, dial model.DialFunc, payload []byte) ([]by
 	}
 	defer conn.Close()
 
+	retry.ArmCtx(ctx, conn)
 	if _, err := conn.Write(payload); err != nil {
 		return nil, err
 	}
@@ -516,20 +561,26 @@ func isTruncationErr(ctx context.Context, err error) bool {
 	return false
 }
 
+// markTruncated records the cut that ended stage and warns "partial:<reason>".
 func markTruncated(ctx context.Context, out *model.EndpointResult, stage string, err error) {
+	rec, _ := retry.CutRecord(ctx, stage, err) // callers checked isTruncationErr
+	out.Probes = append(out.Probes, rec)
 	out.ProbesTruncated = true
 	out.TruncatedStage = stage
-	switch {
-	case errors.Is(err, model.ErrProbeBudgetExceeded):
-		out.TruncatedReason = "probe_budget"
-	case errors.Is(err, model.ErrCircuitOpen):
-		out.TruncatedReason = "circuit_open"
-	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		out.TruncatedReason = "target_timeout"
-	default:
-		out.TruncatedReason = "rate_limited"
+	out.TruncatedReason = string(rec.Reason)
+	out.AppendWarning("partial:" + string(rec.Reason))
+}
+
+// failureRecord maps a stage-1 error to its record: a cut, a dial failure, or an unclassified error.
+func failureRecord(ctx context.Context, stage string, err error) model.ProbeRecord {
+	if rec, ok := retry.CutRecord(ctx, stage, err); ok {
+		return rec
 	}
-	out.AppendWarning("rate_limited_or_truncated")
+	st, rs := model.ClassifyDialError(err)
+	if errors.Is(err, errInvalidIKEPacket) {
+		st, rs = model.StatusError, model.ReasonProbeError
+	}
+	return model.ProbeRecord{Stage: stage, Status: st, Reason: rs, Evidence: err.Error()}
 }
 
 func classifyIKEError(ctx context.Context, stage string, err error) *model.EndpointError {

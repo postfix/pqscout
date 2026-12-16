@@ -42,16 +42,16 @@ type AuthLifetimePolicy struct {
 }
 
 type ClassicalHygienePolicy struct {
-	MinTLSVersion       string
-	AllowedTLS13Ciphers []string
-	WarnMissingTLS13    bool
-	FailMissingTLS13    bool
-	TLS12CBCPolicy      string
-	WarnTLSRSAKEX       bool
-	FailSSHKEX          []string
-	AllowedSSHCiphers   []string
-	FailSSHCiphers      []string
-	WarnSSHCiphers      []string
+	MinTLSVersion         string
+	AllowedTLS13Ciphers   []string
+	WarnMissingTLS13      bool
+	FailMissingTLS13      bool
+	TLS12CBCPolicy        string
+	WarnTLSRSAKEX         bool
+	FailSSHKEX            []string
+	AllowedSSHCiphers     []string
+	FailSSHCiphers        []string
+	WarnSSHCiphers        []string
 	AllowedSSHMACs        []string
 	FailSSHMACs           []string
 	FailIKEv1             bool
@@ -64,7 +64,17 @@ type Policy struct {
 	KEX              KEXPolicy
 	AuthLifetime     AuthLifetimePolicy
 	ClassicalHygiene ClassicalHygienePolicy
+	// TreatRejectedPQGroupAs decides how a PQ group the server rejected is graded:
+	// non_pq_finding (default), warn, or ignore (weakens a security finding).
+	TreatRejectedPQGroupAs string
 }
+
+// Allowed values of Policy.TreatRejectedPQGroupAs.
+const (
+	RejectedPQNonPQFinding = "non_pq_finding"
+	RejectedPQWarn         = "warn"
+	RejectedPQIgnore       = "ignore"
+)
 
 type KEXOverride struct {
 	ApprovedTLSGroups         []string `yaml:"approved_tls_groups"`
@@ -88,16 +98,16 @@ type AuthLifetimeOverride struct {
 }
 
 type ClassicalHygieneOverride struct {
-	MinTLSVersion       *string  `yaml:"min_tls_version"`
-	AllowedTLS13Ciphers []string `yaml:"allowed_tls13_ciphers"`
-	WarnMissingTLS13    *bool    `yaml:"warn_missing_tls13"`
-	FailMissingTLS13    *bool    `yaml:"fail_missing_tls13"`
-	TLS12CBCPolicy      *string  `yaml:"tls12_cbc_policy"`
-	WarnTLSRSAKEX       *bool    `yaml:"warn_tls_rsa_kex"`
-	FailSSHKEX          []string `yaml:"fail_ssh_kex"`
-	AllowedSSHCiphers   []string `yaml:"allowed_ssh_ciphers"`
-	FailSSHCiphers      []string `yaml:"fail_ssh_ciphers"`
-	WarnSSHCiphers      []string `yaml:"warn_ssh_ciphers"`
+	MinTLSVersion         *string  `yaml:"min_tls_version"`
+	AllowedTLS13Ciphers   []string `yaml:"allowed_tls13_ciphers"`
+	WarnMissingTLS13      *bool    `yaml:"warn_missing_tls13"`
+	FailMissingTLS13      *bool    `yaml:"fail_missing_tls13"`
+	TLS12CBCPolicy        *string  `yaml:"tls12_cbc_policy"`
+	WarnTLSRSAKEX         *bool    `yaml:"warn_tls_rsa_kex"`
+	FailSSHKEX            []string `yaml:"fail_ssh_kex"`
+	AllowedSSHCiphers     []string `yaml:"allowed_ssh_ciphers"`
+	FailSSHCiphers        []string `yaml:"fail_ssh_ciphers"`
+	WarnSSHCiphers        []string `yaml:"warn_ssh_ciphers"`
 	AllowedSSHMACs        []string `yaml:"allowed_ssh_macs"`
 	FailSSHMACs           []string `yaml:"fail_ssh_macs"`
 	FailIKEv1             *bool    `yaml:"fail_ikev1"`
@@ -105,11 +115,12 @@ type ClassicalHygieneOverride struct {
 }
 
 type PolicyOverride struct {
-	Name             string                    `yaml:"name"`
-	Base             string                    `yaml:"base"`
-	KEX              *KEXOverride              `yaml:"kex"`
-	AuthLifetime     *AuthLifetimeOverride     `yaml:"auth_lifetime"`
-	ClassicalHygiene *ClassicalHygieneOverride `yaml:"classical_hygiene"`
+	Name                   string                    `yaml:"name"`
+	Base                   string                    `yaml:"base"`
+	KEX                    *KEXOverride              `yaml:"kex"`
+	AuthLifetime           *AuthLifetimeOverride     `yaml:"auth_lifetime"`
+	ClassicalHygiene       *ClassicalHygieneOverride `yaml:"classical_hygiene"`
+	TreatRejectedPQGroupAs *string                   `yaml:"treat_rejected_pq_group_as"`
 }
 
 var commonFailSSHKEX = []string{"*-sha1*", "diffie-hellman-group1-*"}
@@ -186,13 +197,13 @@ func builtinProfile(name string) (Policy, error) {
 				FailExpiryAfter: "2030-12-31",
 			},
 			ClassicalHygiene: ClassicalHygienePolicy{
-				MinTLSVersion:       "TLS 1.3",
-				AllowedTLS13Ciphers: []string{"TLS_AES_256_GCM_SHA384"},
-				WarnMissingTLS13:    false,
-				TLS12CBCPolicy:      "ignore",
-				FailSSHKEX:          slices.Clone(commonFailSSHKEX),
-				AllowedSSHCiphers:   []string{"aes256-gcm@openssh.com", "aes256-ctr"},
-				FailSSHCiphers:      slices.Clone(commonFailSSHCiphers),
+				MinTLSVersion:         "TLS 1.3",
+				AllowedTLS13Ciphers:   []string{"TLS_AES_256_GCM_SHA384"},
+				WarnMissingTLS13:      false,
+				TLS12CBCPolicy:        "ignore",
+				FailSSHKEX:            slices.Clone(commonFailSSHKEX),
+				AllowedSSHCiphers:     []string{"aes256-gcm@openssh.com", "aes256-ctr"},
+				FailSSHCiphers:        slices.Clone(commonFailSSHCiphers),
 				AllowedSSHMACs:        []string{"hmac-sha2-384*", "hmac-sha2-512*"},
 				FailSSHMACs:           slices.Clone(commonFailSSHMACs),
 				FailIKEv1:             true,
@@ -309,6 +320,9 @@ func readCappedPolicyFile(policyFile string) ([]byte, error) {
 }
 
 func applyOverrides(pol *Policy, ov PolicyOverride) {
+	if ov.TreatRejectedPQGroupAs != nil {
+		pol.TreatRejectedPQGroupAs = *ov.TreatRejectedPQGroupAs
+	}
 	if ov.KEX != nil {
 		if ov.KEX.ApprovedTLSGroups != nil {
 			pol.KEX.ApprovedTLSGroups = slices.Clone(ov.KEX.ApprovedTLSGroups)
@@ -405,6 +419,13 @@ func applyOverrides(pol *Policy, ov PolicyOverride) {
 }
 
 func compilePolicy(pol *Policy) error {
+	switch pol.TreatRejectedPQGroupAs {
+	case "":
+		pol.TreatRejectedPQGroupAs = RejectedPQNonPQFinding
+	case RejectedPQNonPQFinding, RejectedPQWarn, RejectedPQIgnore:
+	default:
+		return fmt.Errorf("invalid treat_rejected_pq_group_as %q: must be %q, %q, or %q", pol.TreatRejectedPQGroupAs, RejectedPQNonPQFinding, RejectedPQWarn, RejectedPQIgnore)
+	}
 	if pol.AuthLifetime.MinRSABits < 0 || pol.AuthLifetime.WarnRSABits < 0 || pol.AuthLifetime.MinECCBits < 0 {
 		return fmt.Errorf("key size minimums must be non-negative")
 	}
@@ -465,16 +486,35 @@ func parseExpiryEndOfDayUTC(dateStr string) (time.Time, error) {
 
 // stage1OfferedHybridGroups are the hybrid KEMs offered ahead of classical curves in Stage 1 crypto/tls.
 var stage1OfferedHybridGroups = map[string]struct{}{
-	"X25519MLKEM768":    {},
-	"SecP256r1MLKEM768": {},
+	"X25519MLKEM768":     {},
+	"SecP256r1MLKEM768":  {},
 	"SecP384r1MLKEM1024": {},
 }
 
 // Evaluate grades an endpoint result against pol across kex_hndl, auth_lifetime, and classical_hygiene.
 func Evaluate(res model.EndpointResult, pol Policy, now time.Time) model.GradeVerdict {
 	var verdict model.GradeVerdict
+	class := res.EffectiveClass()
 	switch {
-	case res.Error != nil:
+	case class == model.ClassNA || class == model.ClassUnreachable || class == model.ClassUnconfirmed:
+		msg := fmt.Sprintf("not graded (%s)", class)
+		if res.Diagnostic != nil {
+			msg = fmt.Sprintf("not graded (%s): %s", class, model.DiagnosticText(class, *res.Diagnostic))
+		}
+		na := model.DimensionGrade{Status: model.GradeNA, Reasons: []string{msg}}
+		verdict = model.GradeVerdict{Overall: model.GradeNA, KEXHNDL: na, AuthLifetime: na, ClassicalHygiene: na}
+	case class == model.ClassPartial && !res.HasData():
+		msg := "incomplete scan: no probe completed"
+		if res.Diagnostic != nil {
+			msg = "incomplete scan: " + model.DiagnosticText(class, *res.Diagnostic)
+		}
+		verdict = model.GradeVerdict{
+			Overall:          model.GradeUnknown,
+			KEXHNDL:          model.DimensionGrade{Status: model.GradeUnknown, Reasons: []string{msg}},
+			AuthLifetime:     model.DimensionGrade{Status: model.GradeUnknown, Reasons: []string{msg}},
+			ClassicalHygiene: model.DimensionGrade{Status: model.GradeUnknown, Reasons: []string{msg}},
+		}
+	case res.Error != nil && class == model.ClassErrored:
 		msg := fmt.Sprintf("transport error (%s/%s): %s", res.Error.Stage, res.Error.Code, res.Error.Message)
 		verdict = model.GradeVerdict{
 			Overall:          model.GradeUnknown,
@@ -521,8 +561,68 @@ func Evaluate(res model.EndpointResult, pol Policy, now time.Time) model.GradeVe
 			ClassicalHygiene: model.DimensionGrade{Status: model.GradeUnknown, Reasons: []string{msg}},
 		}
 	}
+	if res.HasData() {
+		verdict.KEXHNDL = adjustKEXForProbes(res, verdict.KEXHNDL, pol)
+		verdict.Overall = worstOverall(verdict)
+	}
+	verdict.Incomplete = class == model.ClassPartial
 	verdict.Risk = assessRisk(res, verdict, pol)
 	return verdict
+}
+
+// hasPQFinding reports whether probed data already shows PQ key exchange support.
+func hasPQFinding(res model.EndpointResult) bool {
+	switch {
+	case res.TLS != nil:
+		for _, g := range res.TLS.SupportedGroups {
+			if g.IsPQC {
+				return true
+			}
+		}
+	case res.IKE != nil:
+		return len(res.IKE.SupportedPQCKeyExchanges) > 0
+	}
+	return false
+}
+
+// adjustKEXForProbes applies the probe-level rules to an absence-driven KEX verdict:
+// not_probed / not_tested PQ groups contribute no finding (n/a), and a rejected PQ
+// group is graded per treat_rejected_pq_group_as. Findings from probed data are kept.
+func adjustKEXForProbes(res model.EndpointResult, kex model.DimensionGrade, pol Policy) model.DimensionGrade {
+	if kex.Status != model.GradeFail && kex.Status != model.GradeUnknown {
+		return kex
+	}
+	if res.TLS != nil && res.TLS.StartTLSUsed && res.TLS.StartTLSSupported != nil && !*res.TLS.StartTLSSupported {
+		return kex
+	}
+	if hasPQFinding(res) {
+		return kex
+	}
+	var unprobed, rejected bool
+	for _, p := range res.Probes {
+		if !p.PQ {
+			continue
+		}
+		switch p.Status {
+		case model.StatusNotProbed, model.StatusNotTested:
+			unprobed = true
+		case model.StatusRejected:
+			rejected = true
+		}
+	}
+	switch {
+	case rejected && kex.Status == model.GradeFail:
+		switch pol.TreatRejectedPQGroupAs {
+		case RejectedPQWarn:
+			return model.DimensionGrade{Status: model.GradeWarn, Reasons: []string{"PQ group rejected by server; treated as warn (treat_rejected_pq_group_as=warn)"}}
+		case RejectedPQIgnore:
+			return model.DimensionGrade{Status: model.GradeNA, Reasons: []string{"PQ group rejected by server; ignored (treat_rejected_pq_group_as=ignore)"}}
+		}
+		return kex
+	case unprobed:
+		return model.DimensionGrade{Status: model.GradeNA, Reasons: []string{"PQ key-exchange groups not probed or not tested; no PQ finding"}}
+	}
+	return kex
 }
 
 func worstOverall(v model.GradeVerdict) model.GradeStatus {

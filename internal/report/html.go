@@ -12,12 +12,15 @@ import (
 )
 
 type htmlTemplateData struct {
-	PolicyName  string
-	PolicyBase  string
-	ToolVersion string
-	ScannedAt   string
-	Duration    string
-	ReportJSON  template.JS
+	PolicyName   string
+	PolicyBase   string
+	ToolVersion  string
+	ScannedAt    string
+	Duration     string
+	ReportJSON   template.JS
+	OverrideNote string
+	DiagCounts   string
+	DiagRows     []diagRow
 }
 
 var htmlReportTmpl = template.Must(template.New("pqscout-html-report").Parse(htmlReportTemplateSource))
@@ -67,12 +70,15 @@ func WriteHTML(w io.Writer, report model.ScanReport) error {
 	}
 
 	data := htmlTemplateData{
-		PolicyName:  policyName,
-		PolicyBase:  policyBase,
-		ToolVersion: toolVersion,
-		ScannedAt:   scannedAt,
-		Duration:    duration,
-		ReportJSON:  template.JS(safeJSON),
+		PolicyName:   policyName,
+		PolicyBase:   policyBase,
+		ToolVersion:  toolVersion,
+		ScannedAt:    scannedAt,
+		Duration:     duration,
+		ReportJSON:   template.JS(safeJSON),
+		OverrideNote: policyOverrideNote(report.Metadata),
+		DiagCounts:   classCountsLine(report.Summary),
+		DiagRows:     diagnosticRows(report.Endpoints),
 	}
 	return htmlReportTmpl.Execute(w, data)
 }
@@ -767,7 +773,8 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     </div>
   </header>
 
-  <section class="kpi-grid" id="kpi-grid" aria-label="Key Performance Indicators"></section>
+  {{if .OverrideNote}}<div class="policy-override-note" role="note">{{.OverrideNote}}</div>
+  {{end}}<section class="kpi-grid" id="kpi-grid" aria-label="Key Performance Indicators"></section>
 
   <section class="charts-grid" aria-label="Executive Charts">
     <div class="chart-card span-5">
@@ -808,6 +815,23 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
         <span class="chart-hint no-print">Click bar to filter</span>
       </div>
       <div id="chart-servers"></div>
+    </div>
+  </section>
+
+  <section class="table-card" id="diagnostics-section" aria-label="Diagnostics">
+    <div class="remediation-section-header">
+      <div>
+        <h2 class="remediation-section-title">Diagnostics</h2>
+        <div class="remediation-section-sub">{{.DiagCounts}}</div>
+      </div>
+    </div>
+    <div class="table-scroll">
+      <table id="diagnostics-table">
+        <thead><tr><th>Endpoint</th><th>Class</th><th>Stage</th><th>Group</th><th>Status</th><th>Reason</th><th>Evidence</th><th>Note</th></tr></thead>
+        <tbody>
+        {{range .DiagRows}}<tr><td>{{.Endpoint}}</td><td>{{.Class}}</td><td>{{.Stage}}</td><td>{{.Group}}</td><td>{{.Status}}</td><td>{{.Reason}}</td><td>{{.Evidence}}</td><td>{{.Note}}</td></tr>
+        {{end}}</tbody>
+      </table>
     </div>
   </section>
 
@@ -974,7 +998,10 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     const risk = grade.risk || {};
     let level = (risk.level || "unknown").toLowerCase();
     let score = typeof risk.score === "number" ? risk.score : -1;
-    if (ep.error || score < 0 || !RISK_META[level] || level === "unknown") {
+    if (grade.overall === "n/a") {
+      return { level: "unknown", score: -1, badge: "N/A" };
+    }
+    if ((ep.error && !ep.endpoint_class) || ep.endpoint_class === "errored" || score < 0 || !RISK_META[level] || level === "unknown") {
       return { level: "unknown", score: -1, badge: "UNKNOWN" };
     }
     return {
@@ -1064,8 +1091,9 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
   const serverCounts = deriveCounts(summary.servers, r => r.server);
 
   const totalEndpoints = typeof summary.total === "number" && summary.total > 0 ? summary.total : rows.length;
-  const erroredCount = typeof summary.errored === "number" ? summary.errored : rows.filter(r => !!r.raw.error).length;
-  const truncatedCount = typeof summary.truncated === "number" ? summary.truncated : rows.filter(r => !!r.raw.probes_truncated).length;
+  const erroredCount = typeof summary.errored === "number" ? summary.errored : rows.filter(r => r.raw.endpoint_class === "errored").length;
+  const partialCount = typeof summary.partial === "number" ? summary.partial : rows.filter(r => r.raw.endpoint_class === "partial").length;
+  const reachableCount = typeof summary.reachable === "number" ? summary.reachable : rows.filter(r => r.raw.reachability === "reachable" || !r.raw.reachability).length;
 
   const kexPass = (summary.kex_hndl && typeof summary.kex_hndl.pass === "number")
     ? summary.kex_hndl.pass
@@ -1079,7 +1107,7 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     {
       label: "Total Endpoints",
       value: String(totalEndpoints),
-      sub: "Errored: " + erroredCount + " · Truncated: " + truncatedCount,
+      sub: "Reachable: " + reachableCount + " · Partial: " + partialCount + (erroredCount > 0 ? " · Errored: " + erroredCount : ""),
       cls: "accent-indigo"
     },
     {

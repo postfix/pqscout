@@ -9,14 +9,23 @@ import (
 	"time"
 
 	"github.com/postfix/pqscout/internal/model"
+	"github.com/postfix/pqscout/internal/starttls/retry"
 )
 
 // Prober implements model.Prober for wire-level SSH KEXINIT and host-key enumeration.
-type Prober struct{}
+type Prober struct {
+	// Env supplies the clock and jitter of the rate-limit procedure; the zero value is production.
+	Env retry.Env
+}
 
 // NewProber returns a new wire-level SSH Prober.
 func NewProber() *Prober {
 	return &Prober{}
+}
+
+// SetProbeTimeout sets the base timeout the retry escalation (x2, x4) starts from; it follows --timeout.
+func (p *Prober) SetProbeTimeout(d time.Duration) {
+	p.Env.Base = d
 }
 
 // Probe performs Phase 1 (banner + KEXINIT capture) and Phase 2 (all host keys) over dial.
@@ -24,11 +33,19 @@ func (p *Prober) Probe(ctx context.Context, dial model.DialFunc, target model.Ta
 	if out == nil {
 		return
 	}
-	sshRes, err := p.probeKexInit(ctx, dial)
-	if err != nil {
+	sess := p.Env.NewSession(ctx)
+	sshRes, oc, err := p.probeKexInit(ctx, sess, dial)
+	switch {
+	case err != nil:
 		out.Error = classifyPreObservationError(err, ctx)
+		out.Probes = append(out.Probes, preObservationRecord(ctx, err))
+		return
+	case oc.Status != model.StatusOK:
+		// Closed by the peer or silent after the retry procedure: classification derives the legacy error.
+		out.Probes = append(out.Probes, oc.Record(model.StageSSHKexinit))
 		return
 	}
+	out.Probes = append(out.Probes, oc.Record(model.StageSSHKexinit))
 	out.SSH = sshRes
 
 	kexAlg := selectMutualPhase2KEX(sshRes.KEXAlgorithms)
@@ -37,15 +54,27 @@ func (p *Prober) Probe(ctx context.Context, dial model.DialFunc, target model.Ta
 		return
 	}
 
-	p.probeHostKeys(ctx, dial, kexAlg, sshRes, out)
+	p.probeHostKeys(ctx, sess, dial, kexAlg, sshRes, out)
 }
 
-func (p *Prober) probeKexInit(ctx context.Context, dial model.DialFunc) (*model.SSHResult, error) {
+// probeKexInit runs phase 1 under the rate-limit procedure: a reset or silence before KEXINIT is
+// repeated on a fresh connection; any other error is returned as is.
+func (p *Prober) probeKexInit(ctx context.Context, sess *retry.Session, dial model.DialFunc) (*model.SSHResult, retry.Outcome, error) {
+	var res *model.SSHResult
+	oc, err := sess.Run(ctx, retry.Opts{}, func(actx context.Context, timeout time.Duration) (err error) {
+		res, err = p.kexInitOnce(actx, dial, timeout)
+		return err
+	})
+	return res, oc, err
+}
+
+func (p *Prober) kexInitOnce(ctx context.Context, dial model.DialFunc, timeout time.Duration) (*model.SSHResult, error) {
 	conn, err := dial(ctx)
 	if err != nil {
-		return nil, err
+		return nil, retry.DialErr{Err: err}
 	}
 	defer conn.Close()
+	retry.Arm(ctx, conn, timeout)
 
 	banner, br, err := exchangeBanner(conn)
 	if err != nil {
@@ -88,7 +117,7 @@ func selectMutualPhase2KEX(serverKEX []string) string {
 	return ""
 }
 
-func (p *Prober) probeHostKeys(ctx context.Context, dial model.DialFunc, kexAlg string, sshRes *model.SSHResult, out *model.EndpointResult) {
+func (p *Prober) probeHostKeys(ctx context.Context, sess *retry.Session, dial model.DialFunc, kexAlg string, sshRes *model.SSHResult, out *model.EndpointResult) {
 	seenFP := make(map[string]struct{})
 	addHostKey := func(info model.SSHHostKeyInfo, warnings []string) {
 		for _, w := range warnings {
@@ -105,10 +134,9 @@ func (p *Prober) probeHostKeys(ctx context.Context, dial model.DialFunc, kexAlg 
 
 	// Probe grouped RSA signature schemes in one connection first, falling back only on rejection.
 	for i := 0; i < len(rsaGroup); i++ {
-		info, warnings, err := p.probeSingleHostKeyGroup(ctx, dial, kexAlg, sshRes, rsaGroup[i:])
+		info, warnings, err := p.hostKeyWithRetry(ctx, sess, dial, kexAlg, sshRes, rsaGroup[i:], out)
 		if err != nil {
-			if reason, truncated := classifyPhase2Truncation(err, ctx); truncated {
-				markSSHTruncated(out, reason)
+			if errors.Is(err, errTruncated) {
 				return
 			}
 			// Rejection or per-key parse failure: fall back to next RSA scheme.
@@ -120,10 +148,9 @@ func (p *Prober) probeHostKeys(ctx context.Context, dial model.DialFunc, kexAlg 
 
 	// Probe each remaining advertised host-key algorithm individually.
 	for _, alg := range remaining {
-		info, warnings, err := p.probeSingleHostKeyGroup(ctx, dial, kexAlg, sshRes, []string{alg})
+		info, warnings, err := p.hostKeyWithRetry(ctx, sess, dial, kexAlg, sshRes, []string{alg}, out)
 		if err != nil {
-			if reason, truncated := classifyPhase2Truncation(err, ctx); truncated {
-				markSSHTruncated(out, reason)
+			if errors.Is(err, errTruncated) {
 				return
 			}
 			continue
@@ -166,12 +193,43 @@ func firstOrDefault(list []string, fallback string) string {
 	return fallback
 }
 
-func (p *Prober) probeSingleHostKeyGroup(ctx context.Context, dial model.DialFunc, kexAlg string, sshRes *model.SSHResult, hostKeyAlgs []string) (model.SSHHostKeyInfo, []string, error) {
+// errTruncated tells probeHostKeys that the stage was cut and already recorded.
+var errTruncated = errors.New("ssh_hostkeys truncated")
+
+// hostKeyWithRetry probes one host-key group. A reset after the earlier ok probes is throttling:
+// it is backed off and resumed on a fresh connection; exhaustion or a cut truncates the stage.
+func (p *Prober) hostKeyWithRetry(ctx context.Context, sess *retry.Session, dial model.DialFunc, kexAlg string, sshRes *model.SSHResult, algs []string, out *model.EndpointResult) (model.SSHHostKeyInfo, []string, error) {
+	var (
+		info     model.SSHHostKeyInfo
+		warnings []string
+	)
+	oc, err := sess.Run(ctx, retry.Opts{ResetIsThrottle: true}, func(actx context.Context, timeout time.Duration) (err error) {
+		info, warnings, err = p.probeSingleHostKeyGroup(actx, dial, kexAlg, sshRes, algs, timeout)
+		return err
+	})
+	switch {
+	case err != nil:
+		if rec, truncated := classifyPhase2Truncation(ctx, err); truncated {
+			markSSHTruncated(out, rec)
+			return info, nil, errTruncated
+		}
+		return info, nil, err // key rejected or unparsable: the caller falls back to the next group
+	case oc.Status != model.StatusOK:
+		markSSHTruncated(out, oc.Record(model.StageSSHHostkeys))
+		return info, nil, errTruncated
+	case oc.Retries > 0:
+		out.Probes = append(out.Probes, oc.Record(model.StageSSHHostkeys))
+	}
+	return info, warnings, nil
+}
+
+func (p *Prober) probeSingleHostKeyGroup(ctx context.Context, dial model.DialFunc, kexAlg string, sshRes *model.SSHResult, hostKeyAlgs []string, timeout time.Duration) (model.SSHHostKeyInfo, []string, error) {
 	conn, err := dial(ctx)
 	if err != nil {
-		return model.SSHHostKeyInfo{}, nil, err
+		return model.SSHHostKeyInfo{}, nil, retry.DialErr{Err: err}
 	}
 	defer conn.Close()
+	retry.Arm(ctx, conn, timeout)
 
 	_, br, err := exchangeBanner(conn)
 	if err != nil {
@@ -225,26 +283,46 @@ func (p *Prober) probeSingleHostKeyGroup(ctx context.Context, dial model.DialFun
 	return parseSSHHostKey(hostKeyAlgs[0], ksBlob, time.Now().UTC())
 }
 
-func markSSHTruncated(out *model.EndpointResult, reason string) {
+// markSSHTruncated records the cut and warns "partial:<reason>".
+func markSSHTruncated(out *model.EndpointResult, rec model.ProbeRecord) {
+	reason := rec.Reason
+	if rec.Status == model.StatusRefused {
+		reason = model.ReasonConnectLost // the host dropped mid-scan
+	}
+	out.Probes = append(out.Probes, rec)
 	out.ProbesTruncated = true
-	out.TruncatedStage = "ssh_hostkeys"
-	out.TruncatedReason = reason
-	out.AppendWarning("rate_limited_or_truncated")
+	out.TruncatedStage = model.StageSSHHostkeys
+	out.TruncatedReason = string(reason)
+	out.AppendWarning("partial:" + string(reason))
 }
 
-func classifyPhase2Truncation(err error, ctx context.Context) (string, bool) {
-	switch {
-	case errors.Is(err, errKexRejected), isProtocolErr(err):
-		return "", false
-	case errors.Is(err, model.ErrProbeBudgetExceeded):
-		return "probe_budget", true
-	case errors.Is(err, model.ErrCircuitOpen):
-		return "circuit_open", true
-	case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(ctx.Err(), context.Canceled) || isNetTimeout(err):
-		return "target_timeout", true
-	default:
-		return "rate_limited", true
+// classifyPhase2Truncation reports whether err ends the host-key stage; the record says why. Key
+// rejection and protocol errors do not.
+func classifyPhase2Truncation(ctx context.Context, err error) (model.ProbeRecord, bool) {
+	if errors.Is(err, errKexRejected) || isProtocolErr(err) {
+		return model.ProbeRecord{}, false
 	}
+	return failureRecord(ctx, model.StageSSHHostkeys, err), true
+}
+
+// failureRecord maps a probe error to its record: a cut, a dial failure, or an unclassified error.
+func failureRecord(ctx context.Context, stage string, err error) model.ProbeRecord {
+	var de retry.DialErr
+	if errors.As(err, &de) {
+		err = de.Err
+	}
+	if rec, ok := retry.CutRecord(ctx, stage, err); ok {
+		return rec
+	}
+	st, rs := model.ClassifyDialError(err)
+	return model.ProbeRecord{Stage: stage, Status: st, Reason: rs, Evidence: err.Error()}
+}
+
+func preObservationRecord(ctx context.Context, err error) model.ProbeRecord {
+	if isProtocolErr(err) {
+		return model.ProbeRecord{Stage: model.StageSSHKexinit, Status: model.StatusError, Reason: model.ReasonProbeError, Evidence: err.Error(), Connected: true}
+	}
+	return failureRecord(ctx, model.StageSSHKexinit, err)
 }
 
 func classifyPreObservationError(err error, ctx context.Context) *model.EndpointError {
@@ -253,7 +331,7 @@ func classifyPreObservationError(err error, ctx context.Context) *model.Endpoint
 	case errors.Is(err, model.ErrCircuitOpen):
 		code = "circuit_open"
 	case errors.Is(err, model.ErrProbeBudgetExceeded):
-		code = "rate_limited"
+		return nil // a cut: classification derives the error from the probe_budget record
 	case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) || isNetTimeout(err):
 		code = "timeout"
 	case isProtocolErr(err):

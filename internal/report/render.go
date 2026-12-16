@@ -99,15 +99,13 @@ func WriteTable(w io.Writer, report model.ScanReport) error {
 		report.Metadata.PolicyName, report.Metadata.PolicyBase, report.Metadata.ToolVersion, scanned, report.Metadata.DurationMS); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(w, "Summary: Total=%d Errored=%d Truncated=%d | Risk: critical=%d high=%d medium=%d low=%d unknown=%d\n",
-		summary.Total, summary.Errored, summary.Truncated,
-		summary.Risk[model.RiskCritical],
-		summary.Risk[model.RiskHigh],
-		summary.Risk[model.RiskMedium],
-		summary.Risk[model.RiskLow],
-		summary.Risk[model.RiskUnknown],
-	); err != nil {
+	if _, err := fmt.Fprintf(w, "Summary: %s\n", summaryMainLine(summary)); err != nil {
 		return err
+	}
+	if note := policyOverrideNote(report.Metadata); note != "" {
+		if _, err := fmt.Fprintf(w, "%s\n", note); err != nil {
+			return err
+		}
 	}
 	if cas := sortedCounts(summary.CAIssuers); len(cas) > 0 {
 		if _, err := fmt.Fprintf(w, "CA Issuers: %s\n", formatInlineCounts(cas)); err != nil {
@@ -149,7 +147,10 @@ func WriteTable(w io.Writer, report model.ScanReport) error {
 			return err
 		}
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	return writeTableDiagnostics(w, report)
 }
 
 func WriteMarkdown(w io.Writer, report model.ScanReport) error {
@@ -165,8 +166,11 @@ func WriteMarkdown(w io.Writer, report model.ScanReport) error {
 	fmt.Fprintf(&b, "- **Tool Version:** `%s`\n", report.Metadata.ToolVersion)
 	fmt.Fprintf(&b, "- **Scanned At:** `%s`\n", scanned)
 	fmt.Fprintf(&b, "- **Duration:** `%d ms`\n", report.Metadata.DurationMS)
-	fmt.Fprintf(&b, "- **Totals:** Total: `%d` | Errored: `%d` | Truncated: `%d`\n\n",
-		summary.Total, summary.Errored, summary.Truncated)
+	fmt.Fprintf(&b, "- **Totals:** %s\n", summaryMainLine(summary))
+	if note := policyOverrideNote(report.Metadata); note != "" {
+		fmt.Fprintf(&b, "- **%s**\n", note)
+	}
+	b.WriteString("\n")
 
 	b.WriteString("## Risk Summary\n\n")
 	b.WriteString("| Critical | High | Medium | Low | Unknown |\n")
@@ -257,6 +261,8 @@ func WriteMarkdown(w io.Writer, report model.ScanReport) error {
 			}
 		}
 	}
+
+	writeMarkdownDiagnostics(&b, report)
 
 	_, err := io.WriteString(w, b.String())
 	return err
@@ -429,7 +435,11 @@ func projectEndpointRow(ep model.EndpointResult) endpointRow {
 
 func formatRiskBadge(ep model.EndpointResult) string {
 	risk := ep.Grade.Risk
-	if ep.Error != nil || risk.Score < 0 || risk.Level == "" || risk.Level == model.RiskUnknown {
+	switch ep.EffectiveClass() {
+	case model.ClassNA, model.ClassUnreachable, model.ClassUnconfirmed:
+		return "N/A"
+	}
+	if !ep.HasData() || risk.Score < 0 || risk.Level == "" || risk.Level == model.RiskUnknown {
 		return "UNKNOWN"
 	}
 	return fmt.Sprintf("%s (%d/100)", strings.ToUpper(string(risk.Level)), risk.Score)

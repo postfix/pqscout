@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"net"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/postfix/pqscout/internal/certinspect"
 	"github.com/postfix/pqscout/internal/model"
+	"github.com/postfix/pqscout/internal/starttls/retry"
 	"github.com/postfix/pqscout/internal/tlsprobe"
 )
 
@@ -56,10 +58,17 @@ var dtls12ProbeBatches = [][]uint16{
 // Prober probes DTLS 1.3 / 1.2 / 1.0 UDP VPN endpoints (RFC 6347 / RFC 9147).
 type Prober struct {
 	rootPool *x509.CertPool
+	// Env supplies the clock and jitter of the silence-retry procedure; the zero value is production.
+	Env retry.Env
 }
 
 func NewProber(rootPool *x509.CertPool) *Prober {
 	return &Prober{rootPool: rootPool}
+}
+
+// SetProbeTimeout sets the base timeout the retry escalation (x2, x4) starts from; it follows --timeout.
+func (p *Prober) SetProbeTimeout(d time.Duration) {
+	p.Env.Base = d
 }
 
 type dtlsProbeResult struct {
@@ -67,24 +76,38 @@ type dtlsProbeResult struct {
 	gotHello bool
 	rawCerts [][]byte
 	gotAlert bool
+	alert    byte // description of the alert, valid when gotAlert
 }
 
 func (p *Prober) Probe(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult) {
 	now := time.Now().UTC()
 
 	// Stage 1: Baseline DTLS 1.3 + 1.2 ClientHello offering hybrid PQC + classical groups.
-	s1, err := p.probeOnce(ctx, dial, clientHelloOpts{
-		recordVersion:     VersionDTLS12,
-		clientVersion:     VersionDTLS12,
-		supportedVersions: []uint16{VersionDTLS13, VersionDTLS12},
-		sni:               target.SNI,
-		ciphers:           stage1DTLSCiphers,
-		groups:            stage1DTLSGroups,
-		keyShareGroups:    []uint16{0x11ec, 0x001d},
+	// UDP silence is retried once at the escalated timeout after the quiet gap; a refusal
+	// (ICMP unreachable seen as ECONNREFUSED on the connected socket) is final.
+	var (
+		s1        dtlsProbeResult
+		attemptEr error
+	)
+	oc, err := p.Env.NewSession(ctx).Run(ctx, retry.Opts{UDP: true}, func(actx context.Context, timeout time.Duration) error {
+		s1, attemptEr = p.probeOnce(retry.WithTimeout(actx, timeout), dial, clientHelloOpts{
+			recordVersion:     VersionDTLS12,
+			clientVersion:     VersionDTLS12,
+			supportedVersions: []uint16{VersionDTLS13, VersionDTLS12},
+			sni:               target.SNI,
+			ciphers:           stage1DTLSCiphers,
+			groups:            stage1DTLSGroups,
+			keyShareGroups:    []uint16{0x11ec, 0x001d},
+		})
+		return attemptEr
 	})
+	if err == nil && oc.Status != model.StatusOK {
+		err = attemptEr // silence or refusal after the procedure
+	}
+	alert, alertSeen := s1.alert, s1.gotAlert
 	if err != nil || !s1.gotHello {
 		// Retry once with pure DTLS 1.2 (some legacy DTLS 1.2/1.0 VPN servers choke on DTLS 1.3 extensions).
-		if err == nil || !isTruncationErr(ctx, err) {
+		if (err == nil || !isTruncationErr(ctx, err)) && oc.Status != model.StatusRefused {
 			s1Fallback, fbErr := p.probeOnce(ctx, dial, clientHelloOpts{
 				recordVersion: VersionDTLS12,
 				clientVersion: VersionDTLS12,
@@ -98,15 +121,36 @@ func (p *Prober) Probe(ctx context.Context, dial model.DialFunc, target model.Ta
 			} else if err == nil {
 				err = fbErr
 			}
+			if s1Fallback.gotAlert && !s1.gotHello {
+				alert, alertSeen = s1Fallback.alert, true
+			}
 		}
 		if err != nil || !s1.gotHello {
+			if alertSeen && !s1.gotHello {
+				// The peer answered with an alert: handshake rejected, not a failed scan.
+				out.Probes = append(out.Probes, model.ProbeRecord{
+					Stage: model.StageDTLSHandshake, Status: model.StatusRejected, Reason: model.ReasonTLSAlert,
+					Evidence: fmt.Sprintf("alert %d", alert), Connected: true,
+				})
+				return
+			}
 			if err == nil {
 				err = errInvalidDTLSPacket
+			}
+			if oc.Status == model.StatusTimeout || oc.Status == model.StatusRefused {
+				out.Probes = append(out.Probes, oc.Record(model.StageDTLSHandshake))
+			} else {
+				out.Probes = append(out.Probes, failureRecord(ctx, model.StageDTLSHandshake, err))
 			}
 			out.Error = classifyDTLSError(ctx, "dtls_handshake", err)
 			return
 		}
 	}
+	stage1 := oc.Record(model.StageDTLSHandshake)
+	if stage1.Status != model.StatusOK { // answered only to the DTLS 1.2 fallback
+		stage1 = model.ProbeRecord{Stage: model.StageDTLSHandshake, Status: model.StatusOK, Connected: true}
+	}
+	out.Probes = append(out.Probes, stage1)
 
 	tlsEquiv := dtlsToTLSEquivalentVersion(s1.hello.version)
 	res := &model.TLSResult{
@@ -252,6 +296,7 @@ func (p *Prober) probeOnce(ctx context.Context, dial model.DialFunc, opts client
 		return dtlsProbeResult{}, err
 	}
 	defer conn.Close()
+	retry.ArmCtx(ctx, conn)
 
 	var (
 		msgSeq     uint16
@@ -291,7 +336,7 @@ func (p *Prober) probeOnce(ctx context.Context, dial model.DialFunc, opts client
 			return res, rErr
 		}
 
-		msgs, gotAlert, _, sawEncrypted, parseErr := reasm.feedDatagram(buf[:n])
+		msgs, gotAlert, alertDesc, sawEncrypted, parseErr := reasm.feedDatagram(buf[:n])
 		if parseErr != nil && len(msgs) == 0 && !gotAlert && !sawEncrypted {
 			if res.gotHello {
 				return res, nil
@@ -336,6 +381,7 @@ func (p *Prober) probeOnce(ctx context.Context, dial model.DialFunc, opts client
 
 		if gotAlert {
 			res.gotAlert = true
+			res.alert = alertDesc
 			return res, nil
 		}
 		if res.gotHello && (sawEncrypted || len(res.rawCerts) > 0) {
@@ -377,20 +423,26 @@ func isTruncationErr(ctx context.Context, err error) bool {
 	return ctx.Err() != nil
 }
 
+// markTruncated records the cut that ended stage and warns "partial:<reason>".
 func markTruncated(ctx context.Context, out *model.EndpointResult, stage string, err error) {
+	rec, _ := retry.CutRecord(ctx, stage, err) // callers checked isTruncationErr
+	out.Probes = append(out.Probes, rec)
 	out.ProbesTruncated = true
 	out.TruncatedStage = stage
-	switch {
-	case errors.Is(err, model.ErrProbeBudgetExceeded):
-		out.TruncatedReason = "probe_budget"
-	case errors.Is(err, model.ErrCircuitOpen):
-		out.TruncatedReason = "circuit_open"
-	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		out.TruncatedReason = "target_timeout"
-	default:
-		out.TruncatedReason = "rate_limited"
+	out.TruncatedReason = string(rec.Reason)
+	out.AppendWarning("partial:" + string(rec.Reason))
+}
+
+// failureRecord maps a stage-1 error to its record: a cut, a dial failure, or an unclassified error.
+func failureRecord(ctx context.Context, stage string, err error) model.ProbeRecord {
+	if rec, ok := retry.CutRecord(ctx, stage, err); ok {
+		return rec
 	}
-	out.AppendWarning("rate_limited_or_truncated")
+	st, rs := model.ClassifyDialError(err)
+	if errors.Is(err, errInvalidDTLSPacket) {
+		st, rs = model.StatusError, model.ReasonProbeError
+	}
+	return model.ProbeRecord{Stage: stage, Status: st, Reason: rs, Evidence: err.Error()}
 }
 
 func classifyDTLSError(ctx context.Context, stage string, err error) *model.EndpointError {

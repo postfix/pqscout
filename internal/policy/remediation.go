@@ -59,18 +59,15 @@ func BuildRemediation(ep model.EndpointResult, pol Policy) *model.RemediationPla
 	priority := priorityFromRisk(ep)
 	caNote := buildCANote(ep, pol)
 
-	if ep.Error != nil {
+	if !ep.HasData() {
 		platform, ownership := classifyForError(ep)
 		return &model.RemediationPlan{
 			Priority:  priority,
 			Platform:  platform,
 			Ownership: ownership,
-			Summary: fmt.Sprintf(
-				"Scan failed during %s (%s): %s. Resolve network reachability or target configuration and re-scan.",
-				ep.Error.Stage, ep.Error.Code, ep.Error.Message,
-			),
-			Steps:  buildErrorSteps(ep),
-			CANote: caNote,
+			Summary:   notGradedSummary(ep),
+			Steps:     buildErrorSteps(ep),
+			CANote:    caNote,
 		}
 	}
 
@@ -106,8 +103,23 @@ func buildTruncationStep(ep model.EndpointResult) string {
 	return fmt.Sprintf("Scan was truncated%s before all probes completed; re-scan this endpoint with higher `--timeout` or `--max-probes-per-host` to confirm PQC KEX support and full protocol/cipher coverage before applying edge/server policy changes.", detailClause)
 }
 
+// notGradedSummary describes why an endpoint without gradable data has no PQC plan.
+func notGradedSummary(ep model.EndpointResult) string {
+	if ep.Error != nil && ep.EffectiveClass() == model.ClassErrored {
+		return fmt.Sprintf(
+			"Scan failed during %s (%s): %s. Resolve network reachability or target configuration and re-scan.",
+			ep.Error.Stage, ep.Error.Code, ep.Error.Message,
+		)
+	}
+	detail := string(ep.EffectiveClass())
+	if ep.Diagnostic != nil {
+		detail = model.DiagnosticText(ep.EffectiveClass(), *ep.Diagnostic)
+	}
+	return fmt.Sprintf("Endpoint not graded (%s). Confirm the service, then re-scan if PQC readiness is needed.", detail)
+}
+
 func priorityFromRisk(ep model.EndpointResult) string {
-	if ep.Error != nil {
+	if !ep.HasData() {
 		return "Info"
 	}
 	switch ep.Grade.Risk.Level {
@@ -339,9 +351,13 @@ func buildErrorSteps(ep model.EndpointResult) []string {
 	if ep.Target.SNI != "" && ep.Target.SNI != ep.Target.Host {
 		targetDesc = fmt.Sprintf("%s (SNI %s)", ep.Target.Host, ep.Target.SNI)
 	}
+	last := model.EndpointError{Code: string(ep.EffectiveClass())}
+	if ep.Error != nil {
+		last = *ep.Error
+	}
 	return []string{
 		fmt.Sprintf("Verify DNS resolution, firewall rules, and network reachability to %s on %s port %d (last error: %s @ %s: %s).",
-			targetDesc, ep.Target.Protocol.TransportNetwork(), ep.Target.Port, ep.Error.Code, ep.Error.Stage, ep.Error.Message),
+			targetDesc, ep.Target.Protocol.TransportNetwork(), ep.Target.Port, last.Code, last.Stage, last.Message),
 		"Confirm the target service is listening, expects the configured protocol/SNI, and is not rate-limiting or dropping scanner handshakes.",
 		"If the endpoint is behind an internal VPN, jump host, or strict ACL, run pqscout from an authorized vantage point or pass --ca-bundle / --dns-servers as needed.",
 		"Re-scan the endpoint with adjusted timing (e.g., --timeout 10s --target-timeout 60s --per-host-delay 100ms) once connectivity is confirmed.",
@@ -1552,7 +1568,9 @@ func buildSelfManagedWebTLSPlan(ep model.EndpointResult, pol Policy, priority st
 		},
 		{
 			platform: "Tomcat / Jetty (Java)",
-			match:    func(s string) bool { return strings.Contains(s, "tomcat") || strings.Contains(s, "apache-coyote") || strings.Contains(s, "jetty") },
+			match: func(s string) bool {
+				return strings.Contains(s, "tomcat") || strings.Contains(s, "apache-coyote") || strings.Contains(s, "jetty")
+			},
 			steps: func() []string {
 				return []string{
 					fmt.Sprintf("Upgrade the JVM to JDK 24+ (JEP 496/497 ML-KEM support) or configure Tomcat Native / APR with OpenSSL 3.5+ (or front the app server with Nginx/Envoy) to enable %s.", f.targetTLSGroup),

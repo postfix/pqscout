@@ -1078,13 +1078,23 @@ func TestProbeSTARTTLSAndFailureContracts(t *testing.T) {
 			_, _ = io.WriteString(c, "421 Too many connections\r\n")
 		})
 		prober := NewProber(pool, "")
+		prober.env = newFakeClock().env()
 		var out model.EndpointResult
 		prober.Probe(context.Background(), dial, model.Target{
 			Host:     "127.0.0.1",
 			Protocol: model.ProtocolSMTP,
 		}, &out)
-		if out.Error == nil || out.Error.Code != "rate_limited" || out.Error.Stage != "starttls" {
-			t.Fatalf("expected rate_limited/starttls error, got %+v", out.Error)
+		// rate_limited is no longer emitted: 421 is throttle evidence, retried with
+		// backoff and, once exhausted, a throttled record the class table maps to partial.
+		if out.Error != nil {
+			t.Fatalf("legacy error must stay empty until classification, got %+v", out.Error)
+		}
+		thr := out.Probes[len(out.Probes)-1]
+		if thr.Stage != "starttls" && thr.Stage != "tls_handshake" || thr.Status != model.StatusThrottled || thr.Reason != model.ReasonThrottleExhausted || thr.Throttle != model.ThrottleBye421 {
+			t.Fatalf("expected throttled/throttle_exhausted with 421_bye evidence, got %+v", out.Probes)
+		}
+		if !out.ProbesTruncated || out.TruncatedReason != "throttle_exhausted" || !slices.Contains(out.Warnings, "partial:throttle_exhausted") {
+			t.Fatalf("expected partial throttle_exhausted, got truncated=%v reason=%q warnings=%v", out.ProbesTruncated, out.TruncatedReason, out.Warnings)
 		}
 	})
 
@@ -1114,6 +1124,7 @@ func TestProbeSTARTTLSAndFailureContracts(t *testing.T) {
 		})
 
 		prober := NewProber(pool, "")
+		prober.env = newFakeClock().env()
 		var out model.EndpointResult
 		prober.Probe(context.Background(), dial, model.Target{Host: "127.0.0.1", Protocol: model.ProtocolTLS}, &out)
 
@@ -1173,8 +1184,8 @@ func TestProbeSTARTTLSAndFailureContracts(t *testing.T) {
 		if !out.ProbesTruncated || out.TruncatedStage != "tls_groups" || out.TruncatedReason != "probe_budget" {
 			t.Fatalf("unexpected truncation fields: truncated=%v stage=%q reason=%q", out.ProbesTruncated, out.TruncatedStage, out.TruncatedReason)
 		}
-		if !slices.Contains(out.Warnings, "rate_limited_or_truncated") {
-			t.Errorf("expected rate_limited_or_truncated warning, got %v", out.Warnings)
+		if !slices.Contains(out.Warnings, "partial:probe_budget") || slices.Contains(out.Warnings, "rate_limited_or_truncated") {
+			t.Errorf("expected partial:probe_budget warning (rate_limited_or_truncated is replaced), got %v", out.Warnings)
 		}
 		if len(out.TLS.CertChain) != 2 {
 			t.Errorf("expected Stage 1 certs preserved, got %d", len(out.TLS.CertChain))
@@ -1215,7 +1226,7 @@ func TestProbeSTARTTLSAndFailureContracts(t *testing.T) {
 			wantCode string
 		}{
 			{"CircuitOpen", model.ErrCircuitOpen, "circuit_open"},
-			{"ProbeBudget", model.ErrProbeBudgetExceeded, "rate_limited"},
+			{"ProbeBudget", model.ErrProbeBudgetExceeded, ""},
 			{"Timeout", context.DeadlineExceeded, "timeout"},
 			{"DialOpError", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, "dial_error"},
 			{"GenericError", errors.New("unexpected"), "protocol_error"},
@@ -1226,6 +1237,14 @@ func TestProbeSTARTTLSAndFailureContracts(t *testing.T) {
 				prober.Probe(context.Background(), func(context.Context) (net.Conn, error) {
 					return nil, tc.err
 				}, model.Target{Host: "127.0.0.1", Protocol: model.ProtocolTLS}, &out)
+				if tc.wantCode == "" {
+					// rate_limited is no longer emitted for the probe budget: a probe_budget cut
+					// record carries it and the legacy error stays empty.
+					if out.Error != nil || len(out.Probes) == 0 || out.Probes[0].Reason != model.ReasonProbeBudget {
+						t.Fatalf("got error %+v probes %+v, want no error and a probe_budget record", out.Error, out.Probes)
+					}
+					return
+				}
 				if out.Error == nil || out.Error.Code != tc.wantCode || out.Error.Stage != "tls_handshake" {
 					t.Fatalf("got error %+v, want code=%q stage=tls_handshake", out.Error, tc.wantCode)
 				}
@@ -1272,18 +1291,21 @@ func TestProbeSTARTTLSAndFailureContracts(t *testing.T) {
 		})
 
 		prober := NewProber(pool2, "")
+		prober.env = newFakeClock().env()
 		var outRST model.EndpointResult
 		prober.Probe(context.Background(), dialRST, model.Target{
 			Host:     "127.0.0.1",
 			Protocol: model.ProtocolTLS,
 			SNI:      "throttle.example.test",
 		}, &outRST)
-		if !outRST.ProbesTruncated || outRST.TruncatedStage != "tls_groups" || outRST.TruncatedReason != "rate_limited" {
-			t.Fatalf("expected tls_groups/rate_limited truncation, got truncated=%v stage=%q reason=%q",
+		// A peer that resets every wire probe, the control probe included, is closed_by_peer
+		// after an ok stage 1: partial(peer_closed_mid_scan); rate_limited is no longer emitted.
+		if !outRST.ProbesTruncated || outRST.TruncatedStage != "tls_groups" || outRST.TruncatedReason != "peer_closed_mid_scan" {
+			t.Fatalf("expected tls_groups/peer_closed_mid_scan truncation, got truncated=%v stage=%q reason=%q",
 				outRST.ProbesTruncated, outRST.TruncatedStage, outRST.TruncatedReason)
 		}
-		if !slices.Contains(outRST.Warnings, "rate_limited_or_truncated") {
-			t.Errorf("expected rate_limited_or_truncated warning, got %v", outRST.Warnings)
+		if !slices.Contains(outRST.Warnings, "partial:peer_closed_mid_scan") {
+			t.Errorf("expected partial:peer_closed_mid_scan warning, got %v", outRST.Warnings)
 		}
 
 		// Sub-case B: Stage 3 hits ErrCircuitOpen -> TruncatedStage="tls_ciphers", TruncatedReason="circuit_open".
@@ -1308,9 +1330,15 @@ func TestProbeSTARTTLSAndFailureContracts(t *testing.T) {
 		}
 		var outS3 model.EndpointResult
 		prober.Probe(context.Background(), wrappedDial, model.Target{Host: "127.0.0.1", Protocol: model.ProtocolTLS}, &outS3)
-		if !outS3.ProbesTruncated || outS3.TruncatedStage != "tls_ciphers" || outS3.TruncatedReason != "circuit_open" {
-			t.Fatalf("expected tls_ciphers/circuit_open truncation, got truncated=%v stage=%q reason=%q",
-				outS3.ProbesTruncated, outS3.TruncatedStage, outS3.TruncatedReason)
+		// No probe of this host was ok (only alerts), so the cut is not a partial result:
+		// class n/a with the circuit_open cut as diagnostic (partial needs ok>=1, see
+		// TestProbe_CircuitOpenAfterOKIsPartial for the partial case).
+		cutRecs := recordsWhere(&outS3, func(p model.ProbeRecord) bool { return p.Reason == model.ReasonCircuitOpen })
+		if len(cutRecs) != 1 || cutRecs[0].Stage != "tls_ciphers" {
+			t.Fatalf("expected one tls_ciphers/circuit_open cut record, got %+v", outS3.Probes)
+		}
+		if c := model.Classify("tcp", outS3.Probes); c.Class != model.ClassNA {
+			t.Fatalf("expected class n/a, got %+v", c)
 		}
 
 		// Sub-case C: Mid-scan STARTTLS ErrTransientThrottle in Stage 2.
@@ -1336,8 +1364,8 @@ func TestProbeSTARTTLSAndFailureContracts(t *testing.T) {
 			Protocol: model.ProtocolSMTP,
 			SNI:      "throttle.example.test",
 		}, &outSMTP)
-		if !outSMTP.ProbesTruncated || outSMTP.TruncatedReason != "rate_limited" {
-			t.Fatalf("expected mid-scan SMTP 421 rate_limited truncation, got truncated=%v reason=%q", outSMTP.ProbesTruncated, outSMTP.TruncatedReason)
+		if !outSMTP.ProbesTruncated || outSMTP.TruncatedReason != "throttle_exhausted" {
+			t.Fatalf("expected mid-scan SMTP 421 throttle_exhausted truncation, got truncated=%v reason=%q", outSMTP.ProbesTruncated, outSMTP.TruncatedReason)
 		}
 	})
 }
