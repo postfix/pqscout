@@ -25,6 +25,7 @@ const (
 	ReasonTLSAlert                      Reason = "tls_alert"
 	ReasonRefused                       Reason = "refused"
 	ReasonUnsupported                   Reason = "unsupported"
+	ReasonSilentDrop                    Reason = "silent_drop"
 )
 
 var allReasons = []Reason{
@@ -32,7 +33,7 @@ var allReasons = []Reason{
 	ReasonTargetTimeout, ReasonBudgetExhausted, ReasonProbeBudget, ReasonCircuitOpen, ReasonProbeError,
 	ReasonHandshakeRejectedUnknownCause, ReasonDNSError, ReasonUnsupportedService, ReasonQUICDetected,
 	ReasonPortClosed, ReasonSilence, ReasonClosedByPeer, ReasonPQIntolerant, ReasonTLSAlert, ReasonRefused,
-	ReasonUnsupported,
+	ReasonUnsupported, ReasonSilentDrop,
 }
 
 // AllReasons returns the full reason enum.

@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/postfix/pqscout/internal/discover"
 	"github.com/postfix/pqscout/internal/model"
 	"github.com/postfix/pqscout/internal/policy"
 )
@@ -211,5 +214,44 @@ func TestRun_ZeroReachablePrintsMessageAndExits2(t *testing.T) {
 	}
 	if rep.Endpoints[0].Error == nil {
 		t.Fatal("legacy error must stay populated for unreachable endpoints")
+	}
+}
+
+func TestBuildReport_NamesReachable(t *testing.T) {
+	pol, _ := policy.Load("nist", "")
+	a := mkEP("10.0.0.1", 443, model.ProtocolTLS, "a.example", ok("tls_handshake"))
+	a2 := mkEP("10.0.0.1", 443, model.ProtocolQUIC, "a.example", ok("quic_handshake")) // same name again
+	b := mkEP("10.0.0.2", 22, model.ProtocolSSH, "", ok("ssh_kexinit"))                // no SNI: host counts
+	down := mkEP("10.0.0.3", 443, model.ProtocolTLS, "c.example",
+		model.ProbeRecord{Stage: "tls_handshake", Status: model.StatusRefused, Reason: model.ReasonRefused})
+	rep := buildReport(time.Now().UTC(), 0, 4, pol, []model.EndpointResult{a, a2, b, down})
+	if rep.Summary.NamesReachable != 2 {
+		t.Fatalf("names_reachable = %d, want 2 (a.example, 10.0.0.2); summary=%+v", rep.Summary.NamesReachable, rep.Summary)
+	}
+}
+
+func TestRun_FunnelOnlyWhenDiscoveryRan(t *testing.T) {
+	orig := discoverFunc
+	t.Cleanup(func() { discoverFunc = orig })
+	discoverFunc = func(_ context.Context, _ discover.Options) ([]model.Target, discover.Stats, error) {
+		return nil, discover.Stats{SubdomainsFound: 9822, ResolvedNames: 1751, UniquePublicIPs: 1142, IPsWithOpenPorts: 431, OpenEndpoints: 10153}, nil
+	}
+	var out, errb bytes.Buffer
+	run(context.Background(), []string{"--domain", "example.com", "--format", "json"}, &out, &errb)
+	var rep model.ScanReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("%v: %s", err, out.String())
+	}
+	want := model.Discovery{DNSNames: 9822, ResolvedNames: 1751, UnresolvedNames: 8071, UniqueIPs: 1142, IPsWithOpenPorts: 431, Endpoints: 10153}
+	if rep.Metadata.Discovery == nil || *rep.Metadata.Discovery != want {
+		t.Fatalf("discovery = %+v, want %+v", rep.Metadata.Discovery, want)
+	}
+
+	f := filepath.Join(t.TempDir(), "t.txt")
+	_ = os.WriteFile(f, []byte(""), 0o600)
+	out.Reset()
+	run(context.Background(), []string{"--targets", f, "--format", "json"}, &out, &errb)
+	if strings.Contains(out.String(), `"discovery"`) {
+		t.Fatalf("funnel must be omitted without discovery: %s", out.String())
 	}
 }

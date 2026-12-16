@@ -3,6 +3,7 @@ package report
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -406,5 +407,83 @@ func TestWriteMarkdown_RemediationActionPlanGroupingAndSorting(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), "## Remediation Action Plan") {
 		t.Errorf("WriteMarkdown should omit Remediation Action Plan when no endpoint has Remediation")
+	}
+}
+
+func funnelReport(withDiscovery bool) model.ScanReport {
+	rep := model.ScanReport{
+		SchemaVersion: model.SchemaVersion,
+		Metadata:      model.ScanMetadata{PolicyName: "nist", PolicyBase: "nist", ToolVersion: "t"},
+		Summary:       model.Summary{Total: 7, Reachable: 5, Partial: 1, NamesReachable: 3},
+		Endpoints: []model.EndpointResult{{
+			Target:          model.Target{Host: "192.0.2.1", Port: 443, Protocol: model.ProtocolTLS, SNI: "a.example.com"},
+			ProbesTruncated: true, TruncatedStage: "tls_groups", TruncatedReason: "io_timeout",
+		}},
+	}
+	if withDiscovery {
+		rep.Metadata.Discovery = &model.Discovery{DNSNames: 9822, ResolvedNames: 1751, UnresolvedNames: 8071,
+			UniqueIPs: 1142, IPsWithOpenPorts: 431, Endpoints: 10153}
+	}
+	return rep
+}
+
+func renderAll(t *testing.T, rep model.ScanReport) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for name, fn := range map[string]func(io.Writer, model.ScanReport) error{
+		"table": WriteTable, "markdown": WriteMarkdown, "html": WriteHTML, "json": WriteJSON} {
+		var b bytes.Buffer
+		if err := fn(&b, rep); err != nil {
+			t.Fatal(err)
+		}
+		out[name] = b.String()
+	}
+	return out
+}
+
+func TestFunnelShownFirstInAllFormats(t *testing.T) {
+	for name, s := range renderAll(t, funnelReport(true)) {
+		if name == "json" {
+			for _, k := range []string{`"discovery"`, `"dns_names": 9822`, `"resolved_names": 1751`, `"unresolved_names": 8071`,
+				`"unique_ips": 1142`, `"ips_with_open_ports": 431`, `"endpoints": 10153`, `"names_reachable": 3`, `"truncated"`} {
+				if !strings.Contains(s, k) {
+					t.Errorf("json missing %s", k)
+				}
+			}
+			continue
+		}
+		for _, want := range []string{"9822", "1751", "8071", "1142", "431", "10153", "not resolving"} {
+			if !strings.Contains(s, want) {
+				t.Errorf("%s missing %q", name, want)
+			}
+		}
+		if name != "html" && strings.Index(s, "9822") > strings.Index(s, "Total=") {
+			t.Errorf("%s: funnel must precede the endpoint summary", name)
+		}
+		if !strings.Contains(s, "names with a reachable endpoint: 3") {
+			t.Errorf("%s missing names_reachable line", name)
+		}
+	}
+}
+
+func TestFunnelAbsentWithoutDiscovery(t *testing.T) {
+	for name, s := range renderAll(t, funnelReport(false)) {
+		if strings.Contains(s, "not resolving") || strings.Contains(s, `"discovery"`) || strings.Contains(s, "DNS names") {
+			t.Errorf("%s shows a funnel without discovery", name)
+		}
+	}
+}
+
+func TestNoTruncatedLabelInMainView(t *testing.T) {
+	for name, s := range renderAll(t, funnelReport(true)) {
+		if name == "json" {
+			continue
+		}
+		if strings.Contains(s, "Truncated") {
+			t.Errorf("%s contains the label %q", name, "Truncated")
+		}
+	}
+	if !strings.Contains(renderAll(t, funnelReport(true))["html"], `"Partial (cut by "`) {
+		t.Errorf("html detail row must be 'Partial (cut by <reason>)'")
 	}
 }

@@ -362,7 +362,7 @@ A *cut* is a stage ended early by timeout, budget exhaustion, throttle exhaustio
 
 **Statuses:** `ok`, `unsupported`, `rejected`, `throttled` (final status means retries were exhausted; a probe that recovered ends `ok` with the retry count in evidence), `closed_by_peer`, `refused` (TCP RST at connect, `ECONNREFUSED`, `ENETUNREACH`, `EHOSTUNREACH`, resolve failure), `timeout` (connect or I/O), `pq_intolerant`, `error` (protocol-parse and internal failures only). `partial` is an endpoint class and a reason, never a probe status.
 
-**Reasons** (`diagnostic.reason`, `truncated_reason`): `throttle_exhausted`, `io_timeout`, `connect_timeout`, `connect_lost`, `peer_closed_mid_scan`, `target_timeout`, `budget_exhausted`, `probe_budget`, `circuit_open`, `probe_error`, `handshake_rejected_unknown_cause`, `dns_error`, `unsupported_service`, `quic_detected`, `port_closed`, `silence`, `closed_by_peer`, `pq_intolerant`, `tls_alert`, `refused`, `unsupported`. Default reason per status when nothing more specific applies:
+**Reasons** (`diagnostic.reason`, `truncated_reason`): `throttle_exhausted`, `io_timeout`, `connect_timeout`, `connect_lost`, `peer_closed_mid_scan`, `target_timeout`, `budget_exhausted`, `probe_budget`, `circuit_open`, `probe_error`, `handshake_rejected_unknown_cause`, `dns_error`, `unsupported_service`, `quic_detected`, `port_closed`, `silence`, `closed_by_peer`, `pq_intolerant`, `tls_alert`, `refused`, `unsupported`, `silent_drop`. Default reason per status when nothing more specific applies:
 
 | Status | Default reason |
 | --- | --- |
@@ -418,6 +418,8 @@ Probe timeouts escalate per failing probe: the initial attempt uses `--timeout` 
 
 `--timeout` sets the escalation base (5/10/20 s scale) for the tls, ssh, ike, dtls, openvpn and quic probers. Every probe record in the JSON output carries `retries` (the number of retries that probe needed; `0` when none).
 
+**Silent drop vs rate limiting (TLS group and cipher offers):** a CDN edge (for example AWS CloudFront, Cloudflare) can drop a ClientHello for an unsupported group with no alert and no reset. When an offer times out with no data, the prober waits the quiet gap (full jitter in [0, 2 s]) and retries the same offer once at the same base timeout (no escalation). If that times out again it sends the classical control hello on a fresh connection (one try). Control passes: the edge is alive and ignores this offer, so the probe is `rejected` with reason `silent_drop` and evidence `no response; control ok`, and enumeration continues with the next group (never a cut, never `partial`). Once established for one group, later silent groups of the endpoint skip the base retry (one attempt plus the control). Control fails: the edge may be rate limiting or blocking, so the escalation above (10 s, then 20 s) and the existing `io_timeout`, `target_timeout` and `closed_by_peer` rules apply. Worst case per silent group on a live edge: 5 s + gap + 5 s + control. Worst case when the control also fails (timeout path, retry counter 3 = base retry + 2 escalations): 5 + 2 + 5 + 5 (control) + 2 + 10 + 4 + 20 = 53 s of I/O and gaps, waiting at most 8 s, still under the 60 s hard cap.
+
 **Decision for veto (TLS EOF / `close_notify`):** when a TLS offer ends in a clean close (`close_notify` or a non-reset EOF), the prober runs one immediate control probe with no quiet gap. If the control passes the offer is `rejected` (the peer is a TLS server that closed on this offer); if the control fails it is `closed_by_peer`. A reset (as opposed to a clean close) follows the quiet-gap ladder above.
 
 ### Edge and WAF note
@@ -436,6 +438,10 @@ At a CDN or WAF, results describe the edge, not the origin. HTTP/3 capability is
 
 For context, `testssl.sh` tolerates a limited number of socket and OpenSSL failures before aborting a check (`MAX_SOCKET_FAIL` and `MAX_OSSL_FAIL`, defaults of 2 `[UNVERIFIED]`).
 
+### Discovery funnel
+
+With `--domain`, every output (table, markdown, HTML, JSON `scan_metadata.discovery`) opens with the funnel: DNS names found, resolved (unique names with at least one public IP), not resolving (names minus resolved), unique public IPs, IPs with at least one open scanned port, and endpoints (host + port + transport + SNI). The endpoint line follows with total endpoints, reachable endpoints and the number of names with at least one reachable endpoint (`summary.names_reachable`). Names that do not resolve (they no longer exist) are counted, not scanned. With `--targets` or nmap input there is no discovery, so the funnel is omitted. Results cut short are labelled "Partial", not "Truncated".
+
 ### Compatibility with schema 1.0
 
 `schema_version` is now `"1.1"`; reports of version 1.0 still parse (the new fields are additive). Consumer-visible changes:
@@ -447,6 +453,7 @@ For context, `testssl.sh` tolerates a limited number of socket and OpenSSL failu
 - `Summary.Errored` (`errored`) now counts only endpoints of class `errored`; new summary keys `reachable`, `graded`, `n_a`, `partial`, `unconfirmed`, `unreachable`, `rejected`, `throttled`, `pq_intolerant`.
 - New endpoint keys `endpoint_class`, `reachability`, `diagnostic`, `probes[]`; `truncated_*` stay populated for `partial` endpoints.
 - `rate_limited` is no longer emitted as a `truncated_reason` (replaced by `throttle_exhausted`), and the `rate_limited` error code is superseded by the `throttled` status.
+- New `scan_metadata.discovery` object (keys `dns_names`, `resolved_names`, `unresolved_names`, `unique_ips`, `ips_with_open_ports`, `endpoints`), present only when targets came from `--domain` discovery; new summary key `names_reachable`. The legacy summary key `truncated` stays as an alias of `partial`.
 - Main-view summary lines show `total`, `reachable`, grade/risk counts, `partial`, and `errored` only when above 0; `Summary.Overall` and the dimension counts count only `graded` endpoints.
 
 ---

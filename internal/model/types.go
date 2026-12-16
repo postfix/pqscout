@@ -149,6 +149,19 @@ type ScanMetadata struct {
 	TreatRejectedPQGroupAs string `json:"treat_rejected_pq_group_as,omitempty"`
 	TargetsTotal           int    `json:"targets_total"`
 	SkippedNmapPorts       int    `json:"skipped_nmap_ports,omitempty"`
+	// Discovery is the DNS discovery funnel; nil (omitted) when targets did not come from --domain discovery.
+	Discovery *Discovery `json:"discovery,omitempty"`
+}
+
+// Discovery counts each stage of --domain discovery. Names that do not resolve are
+// counted (UnresolvedNames = DNSNames - ResolvedNames) but never scanned.
+type Discovery struct {
+	DNSNames         int `json:"dns_names"`           // names found by enumeration
+	ResolvedNames    int `json:"resolved_names"`      // unique names with at least one public IP
+	UnresolvedNames  int `json:"unresolved_names"`    // names that do not resolve / no longer exist
+	UniqueIPs        int `json:"unique_ips"`          // unique public IPs
+	IPsWithOpenPorts int `json:"ips_with_open_ports"` // IPs with at least one open scanned port
+	Endpoints        int `json:"endpoints"`           // host+port+transport+sni targets
 }
 
 type Summary struct {
@@ -160,10 +173,11 @@ type Summary struct {
 	Partial          int                 `json:"partial"`
 	Unconfirmed      int                 `json:"unconfirmed"`
 	Unreachable      int                 `json:"unreachable"`
-	Rejected         int                 `json:"rejected"`      // probe-level, final status only
-	Throttled        int                 `json:"throttled"`     // probe-level, final status only
-	PQIntolerant     int                 `json:"pq_intolerant"` // probe-level, final status only
-	Truncated        int                 `json:"truncated"`
+	Rejected         int                 `json:"rejected"`          // probe-level, final status only
+	Throttled        int                 `json:"throttled"`         // probe-level, final status only
+	PQIntolerant     int                 `json:"pq_intolerant"`     // probe-level, final status only
+	Truncated        int                 `json:"truncated"`         // legacy alias of partial; kept for compatibility
+	NamesReachable   int                 `json:"names_reachable"`   // unique SNI/host names with at least one reachable endpoint
 	Risk             map[RiskLevel]int   `json:"risk"`              // all 5 keys initialized to 0
 	Overall          map[GradeStatus]int `json:"overall"`           // all 4 keys initialized to 0
 	KEXHNDL          map[GradeStatus]int `json:"kex_hndl"`          // all 4 keys initialized to 0

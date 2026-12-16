@@ -109,3 +109,30 @@ func TestRunPipeline_WithHooks(t *testing.T) {
 		t.Errorf("counts ssh=%d tls=%d quic=%d, want 1/2/2", sshCount, tlsCount, quicCount)
 	}
 }
+
+func TestRun_FunnelCountsUniqueNamesNotMappings(t *testing.T) {
+	_, stats, err := Run(context.Background(), Options{
+		Domains: []string{"example.com"},
+		EnumerateFunc: func(_ context.Context, _ string) ([]string, string, error) {
+			return []string{"a.example.com", "b.example.com", "gone.example.com"}, "mock", nil
+		},
+		// b resolves to two IPs: 3 mappings but only 2 unique resolved names.
+		ResolveFunc: func(_ context.Context, _ []string) (map[string][]string, string, error) {
+			return map[string][]string{
+				"192.0.2.10": {"a.example.com", "b.example.com"},
+				"192.0.2.11": {"b.example.com"},
+			}, "mock", nil
+		},
+		PortScanFunc: func(_ context.Context, _ []string, _ portscan.Config) (map[string][]int, error) {
+			return map[string][]int{"192.0.2.10": {443}, "192.0.2.11": nil}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// names: a, b, gone + the root domain itself = 4.
+	if stats.SubdomainsFound != 4 || stats.ResolvedNames != 2 || stats.LiveHosts != 3 ||
+		stats.UniquePublicIPs != 2 || stats.IPsWithOpenPorts != 1 || stats.OpenEndpoints != 2 {
+		t.Fatalf("stats = %+v", stats)
+	}
+}

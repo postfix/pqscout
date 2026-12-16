@@ -99,6 +99,11 @@ func WriteTable(w io.Writer, report model.ScanReport) error {
 		report.Metadata.PolicyName, report.Metadata.PolicyBase, report.Metadata.ToolVersion, scanned, report.Metadata.DurationMS); err != nil {
 		return err
 	}
+	for _, l := range funnelLines(report.Metadata, summary) {
+		if _, err := fmt.Fprintln(w, l); err != nil {
+			return err
+		}
+	}
 	if _, err := fmt.Fprintf(w, "Summary: %s\n", summaryMainLine(summary)); err != nil {
 		return err
 	}
@@ -166,6 +171,9 @@ func WriteMarkdown(w io.Writer, report model.ScanReport) error {
 	fmt.Fprintf(&b, "- **Tool Version:** `%s`\n", report.Metadata.ToolVersion)
 	fmt.Fprintf(&b, "- **Scanned At:** `%s`\n", scanned)
 	fmt.Fprintf(&b, "- **Duration:** `%d ms`\n", report.Metadata.DurationMS)
+	for _, l := range funnelLines(report.Metadata, summary) {
+		fmt.Fprintf(&b, "- **%s**\n", l)
+	}
 	fmt.Fprintf(&b, "- **Totals:** %s\n", summaryMainLine(summary))
 	if note := policyOverrideNote(report.Metadata); note != "" {
 		fmt.Fprintf(&b, "- **%s**\n", note)

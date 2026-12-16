@@ -235,8 +235,8 @@ func TestStatusDefaultReasonTable(t *testing.T) {
 	if ValidReason("rate_limited") {
 		t.Fatal("rate_limited must not be a valid reason")
 	}
-	if len(AllReasons()) != 21 {
-		t.Fatalf("reason enum has %d entries, want 21", len(AllReasons()))
+	if len(AllReasons()) != 22 {
+		t.Fatalf("reason enum has %d entries, want 22", len(AllReasons()))
 	}
 }
 

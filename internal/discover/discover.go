@@ -47,9 +47,12 @@ type Options struct {
 
 type Stats struct {
 	SubdomainsFound int
+	ResolvedNames   int // unique names with at least one public IP (LiveHosts counts host-IP mappings)
 	LiveHosts       int
 	UniquePublicIPs int
-	OpenEndpoints   int
+	// IPsWithOpenPorts counts IPs with at least one open scanned port.
+	IPsWithOpenPorts int
+	OpenEndpoints    int
 }
 
 func logProgress(w io.Writer, format string, args ...any) {
@@ -117,15 +120,21 @@ func Run(ctx context.Context, opts Options) ([]model.Target, Stats, error) {
 	}
 
 	liveCount := 0
+	resolvedNames := make(map[string]struct{})
 	uniqueIPs := make([]string, 0, len(ipToHosts))
 	for ip, hs := range ipToHosts {
 		uniqueIPs = append(uniqueIPs, ip)
 		liveCount += len(hs)
+		for _, h := range hs {
+			resolvedNames[h] = struct{}{}
+		}
 	}
+	stats.ResolvedNames = len(resolvedNames)
 	slices.Sort(uniqueIPs)
 	stats.LiveHosts = liveCount
 	stats.UniquePublicIPs = len(uniqueIPs)
-	logProgress(opts.Progress, "%s resolved %d live host-IP mapping(s) across %d unique public IP(s)", dnsBackend, liveCount, len(uniqueIPs))
+	logProgress(opts.Progress, "%s resolved %d of %d name(s) (%d do not resolve), %d host-IP mapping(s) across %d unique public IP(s)",
+		dnsBackend, stats.ResolvedNames, len(allHosts), len(allHosts)-stats.ResolvedNames, liveCount, len(uniqueIPs))
 
 	if len(uniqueIPs) == 0 {
 		return nil, stats, nil
@@ -165,9 +174,14 @@ func Run(ctx context.Context, opts Options) ([]model.Target, Stats, error) {
 		return nil, stats, fmt.Errorf("port scan failed: %w", err)
 	}
 
+	for _, open := range openByIP {
+		if len(open) > 0 {
+			stats.IPsWithOpenPorts++
+		}
+	}
 	targets := ExpandTargets(ipToHosts, openByIP, opts.IncludeQUIC)
 	stats.OpenEndpoints = len(targets)
-	logProgress(opts.Progress, "discovered %d scannable PQC endpoint(s)", len(targets))
+	logProgress(opts.Progress, "%d IP(s) have an open port; discovered %d scannable PQC endpoint(s)", stats.IPsWithOpenPorts, len(targets))
 	return targets, stats, nil
 }
 

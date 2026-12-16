@@ -196,6 +196,9 @@ type scan struct {
 	// pqIntolerant: pq_intolerant was established for one PQ group; the other groups
 	// then use a single reset check.
 	pqIntolerant bool
+	// silentDrop: the edge was shown alive (control passed) while ignoring an offer; later
+	// silent offers skip the base-timeout retry and go straight to the control.
+	silentDrop bool
 }
 
 func (p *Prober) newScan(ctx context.Context, dial model.DialFunc, target model.Target, out *model.EndpointResult) *scan {
@@ -387,12 +390,12 @@ func (s *scan) cutAfter(rq request, reason model.Reason, prior failure, retries 
 	return result{kind: kCut, cut: reason, retries: retries}
 }
 
-// control sends the classical control hello: up to twice, the second after one
+// control sends the classical control hello: up to tries times, each retry after one
 // full-jitter sleep. An alert answer passes (the peer is a TLS server). A non-nil
 // result means the stage was cut while controlling.
-func (s *scan) control(ctx context.Context, rq request, prior failure, retries int) (bool, *result) {
+func (s *scan) control(ctx context.Context, rq request, prior failure, retries, tries int) (bool, *result) {
 	opts := baselineControlHello(s.target.SNI, s.out.TLS)
-	for try := range 2 {
+	for try := range tries {
 		if try == 1 {
 			if cr := s.pause(ctx, s.jitter(1), waitJitter); cr != "" {
 				r := s.cutAfter(rq, cr, prior, retries)
@@ -431,26 +434,28 @@ func (s *scan) markPQIntolerant(rq request, retries int) {
 // usable response is recorded before run returns.
 func (s *scan) run(ctx context.Context, rq request) result {
 	var (
-		n        int                    // escalation retries used (max maxRetries)
-		ctrlOK   int                    // passing control probes of this offer
-		thr      model.ThrottleEvidence // evidence gathered so far, kept on any later cut
-		closedBy = failure{kind: fClosed, status: model.StatusClosedByPeer, reason: model.ReasonClosedByPeer, evidence: "reset; control probe failed"}
+		n                          int // escalation retries used (max maxRetries)
+		extra                      int // base-timeout silent-drop retry (not an escalation step)
+		silentTried, silentChecked bool
+		ctrlOK                     int                    // passing control probes of this offer
+		thr                        model.ThrottleEvidence // evidence gathered so far, kept on any later cut
+		closedBy                   = failure{kind: fClosed, status: model.StatusClosedByPeer, reason: model.ReasonClosedByPeer, evidence: "reset; control probe failed"}
 	)
 	cut := func(reason model.Reason, prior failure) result {
 		if prior.throttle == "" {
 			prior.throttle = thr
 		}
-		return s.cutAfter(rq, reason, prior, n)
+		return s.cutAfter(rq, reason, prior, n+extra)
 	}
 	// control runs one control step; a non-nil result ends run.
 	control := func(prior failure) (bool, *result) {
-		pass, cres := s.control(ctx, rq, prior, n)
+		pass, cres := s.control(ctx, rq, prior, n+extra, 2)
 		if cres != nil {
 			return false, cres
 		}
 		if !pass {
-			s.recordFail(rq, closedBy, n)
-			return false, &result{kind: kCut, cut: model.ReasonPeerClosedMidScan, retries: n}
+			s.recordFail(rq, closedBy, n+extra)
+			return false, &result{kind: kCut, cut: model.ReasonPeerClosedMidScan, retries: n + extra}
 		}
 		ctrlOK++
 		thr = model.ThrottleResetAfterControl
@@ -484,7 +489,7 @@ func (s *scan) run(ctx context.Context, rq request) result {
 			if n > 0 && ctrlOK > 0 {
 				ev = "throttle: transient reset"
 			}
-			return result{resp: resp, kind: kOK, retries: n, evidence: evidenceWith(n, ev)}
+			return result{resp: resp, kind: kOK, retries: n + extra, evidence: evidenceWith(n+extra, ev)}
 		}
 		switch f.kind {
 		case fCut:
@@ -492,14 +497,14 @@ func (s *scan) run(ctx context.Context, rq request) result {
 		case fRefused:
 			// Refused, unreachable or unresolvable: not retried. A host that dropped
 			// after answering ends the stage; one that never answered ends the scan.
-			s.recordFail(rq, f, n)
+			s.recordFail(rq, f, n+extra)
 			if s.everConn {
-				return result{kind: kCut, cut: model.ReasonConnectLost, retries: n}
+				return result{kind: kCut, cut: model.ReasonConnectLost, retries: n + extra}
 			}
-			return result{kind: kFailed, retries: n}
+			return result{kind: kFailed, retries: n + extra}
 		case fRecord:
 			s.out.Probes = append(s.out.Probes, f.rec)
-			return result{kind: kFailed, retries: n}
+			return result{kind: kFailed, retries: n + extra}
 		case fClosed:
 			// A clean close is not retried. One immediate control tells a peer that
 			// closes this offer (rejected) from one that closes everything.
@@ -508,9 +513,9 @@ func (s *scan) run(ctx context.Context, rq request) result {
 			}
 			s.record(rq, model.ProbeRecord{
 				Status: model.StatusRejected, Reason: model.ReasonHandshakeRejectedUnknownCause,
-				Evidence: evidenceWith(n, f.evidence+"; control passed"), Retries: n, Connected: true,
+				Evidence: evidenceWith(n+extra, f.evidence+"; control passed"), Retries: n, Connected: true,
 			})
-			return result{kind: kFailed, retries: n}
+			return result{kind: kFailed, retries: n + extra}
 		case fReset:
 			if !rq.pq {
 				if ctrlOK > 0 {
@@ -518,13 +523,13 @@ func (s *scan) run(ctx context.Context, rq request) result {
 					// rejects this offer.
 					s.record(rq, model.ProbeRecord{
 						Status: model.StatusRejected, Reason: model.ReasonHandshakeRejectedUnknownCause,
-						Evidence: evidenceWith(n, "reset after passing control"), Retries: n, Throttle: model.ThrottleResetAfterControl, Connected: true,
+						Evidence: evidenceWith(n+extra, "reset after passing control"), Retries: n, Throttle: model.ThrottleResetAfterControl, Connected: true,
 					})
-					return result{kind: kFailed, retries: n}
+					return result{kind: kFailed, retries: n + extra}
 				}
 				if n >= maxRetries {
-					s.recordFail(rq, closedBy, n)
-					return result{kind: kCut, cut: model.ReasonPeerClosedMidScan, retries: n}
+					s.recordFail(rq, closedBy, n+extra)
+					return result{kind: kCut, cut: model.ReasonPeerClosedMidScan, retries: n + extra}
 				}
 				if cr := s.pause(ctx, quietGap, waitFixed); cr != "" {
 					return cut(cr, f)
@@ -541,8 +546,8 @@ func (s *scan) run(ctx context.Context, rq request) result {
 				if ok, cres := control(f); !ok {
 					return *cres
 				}
-				s.markPQIntolerant(rq, n)
-				return result{kind: kFailed, retries: n}
+				s.markPQIntolerant(rq, n+extra)
+				return result{kind: kFailed, retries: n + extra}
 			case n == 0:
 				if cr := s.pause(ctx, quietGap, waitFixed); cr != "" {
 					return cut(cr, f)
@@ -562,8 +567,8 @@ func (s *scan) run(ctx context.Context, rq request) result {
 				n++
 				continue
 			case n >= maxRetries && ctrlOK >= 2:
-				s.markPQIntolerant(rq, n)
-				return result{kind: kFailed, retries: n}
+				s.markPQIntolerant(rq, n+extra)
+				return result{kind: kFailed, retries: n + extra}
 			}
 			// Resets mixed with timeouts: no clean verdict, the retries are exhausted.
 			return cut(model.ReasonThrottleExhausted, f)
@@ -578,6 +583,35 @@ func (s *scan) run(ctx context.Context, rq request) result {
 					return cut(cr, f)
 				}
 				continue
+			}
+			// Silent drop vs rate limiting: a TCP read timeout on a group offer is retried
+			// once at the SAME base timeout, then a control probe tells a live edge that
+			// ignores this offer (rejected/silent_drop, the stage goes on) from one that may
+			// be blocking us (the escalation below applies).
+			if f.kind == fIOTimeout && rq.do == nil && n == 0 {
+				if !s.silentDrop && !silentTried {
+					silentTried = true
+					if cr := s.pause(ctx, s.jitter(1), waitJitter); cr != "" {
+						return cut(cr, f)
+					}
+					extra, again = 1, true
+					continue
+				}
+				if !silentChecked {
+					silentChecked = true
+					pass, cres := s.control(ctx, rq, f, n+extra, 1)
+					if cres != nil {
+						return *cres
+					}
+					if pass {
+						s.silentDrop = true
+						s.record(rq, model.ProbeRecord{
+							Status: model.StatusRejected, Reason: model.ReasonSilentDrop,
+							Evidence: evidenceWith(n+extra, "no response; control ok"), Retries: n + extra, Connected: true,
+						})
+						return result{kind: kFailed, retries: n + extra}
+					}
+				}
 			}
 			if n >= maxRetries {
 				reason := f.reason
@@ -594,11 +628,11 @@ func (s *scan) run(ctx context.Context, rq request) result {
 			continue
 		}
 		// Outcomes without a retry procedure: record and move on.
-		s.recordFail(rq, f, n)
+		s.recordFail(rq, f, n+extra)
 		if f.kind == fProto {
-			return result{kind: kProto, retries: n}
+			return result{kind: kProto, retries: n + extra}
 		}
-		return result{kind: kFailed, retries: n}
+		return result{kind: kFailed, retries: n + extra}
 	}
 }
 

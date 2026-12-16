@@ -97,6 +97,17 @@ func writeMarkdownDiagnostics(b *strings.Builder, rep model.ScanReport) {
 	}
 }
 
+// funnelLines is the main-view discovery funnel, shown before the endpoint results.
+// The discovery line is omitted when targets did not come from --domain discovery.
+func funnelLines(m model.ScanMetadata, s model.Summary) []string {
+	var out []string
+	if d := m.Discovery; d != nil {
+		out = append(out, fmt.Sprintf("Discovery: DNS names=%d | resolved=%d | not resolving (not scanned)=%d | unique public IPs=%d | IPs with open ports=%d | endpoints=%d",
+			d.DNSNames, d.ResolvedNames, d.UnresolvedNames, d.UniqueIPs, d.IPsWithOpenPorts, d.Endpoints))
+	}
+	return append(out, fmt.Sprintf("Endpoints: %d | reachable: %d | names with a reachable endpoint: %d", s.Total, s.Reachable, s.NamesReachable))
+}
+
 // summaryMainLine is the main-view summary: total, reachable, grade counts, risk
 // counts, partial, and errored only when positive.
 func summaryMainLine(s model.Summary) string {

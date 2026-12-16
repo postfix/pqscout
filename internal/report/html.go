@@ -20,6 +20,7 @@ type htmlTemplateData struct {
 	ReportJSON   template.JS
 	OverrideNote string
 	DiagCounts   string
+	FunnelLines  []string
 	DiagRows     []diagRow
 }
 
@@ -78,6 +79,7 @@ func WriteHTML(w io.Writer, report model.ScanReport) error {
 		ReportJSON:   template.JS(safeJSON),
 		OverrideNote: policyOverrideNote(report.Metadata),
 		DiagCounts:   classCountsLine(report.Summary),
+		FunnelLines:  funnelLines(report.Metadata, report.Summary),
 		DiagRows:     diagnosticRows(report.Endpoints),
 	}
 	return htmlReportTmpl.Execute(w, data)
@@ -212,6 +214,7 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     color: #ffffff;
   }
   .btn-primary:hover { background: var(--indigo-dark); border-color: var(--indigo-dark); }
+  .funnel { margin: 0 0 16px; padding: 10px 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; font-weight: 600; }
   .kpi-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
@@ -774,7 +777,8 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
   </header>
 
   {{if .OverrideNote}}<div class="policy-override-note" role="note">{{.OverrideNote}}</div>
-  {{end}}<section class="kpi-grid" id="kpi-grid" aria-label="Key Performance Indicators"></section>
+  {{end}}<section class="funnel" id="funnel" aria-label="Discovery funnel">{{range .FunnelLines}}<div>{{.}}</div>{{end}}</section>
+  <section class="kpi-grid" id="kpi-grid" aria-label="Key Performance Indicators"></section>
 
   <section class="charts-grid" aria-label="Executive Charts">
     <div class="chart-card span-5">
@@ -1426,7 +1430,7 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     addKV(netDL, "Duration", (ep.duration_ms || 0) + " ms");
     addKV(netDL, "Probes Sent", String(ep.probes_sent || 0));
     if (ep.probes_truncated) {
-      addKV(netDL, "Truncated", (ep.truncated_stage || "") + " (" + (ep.truncated_reason || "") + ")");
+      addKV(netDL, "Partial (cut by " + (ep.truncated_reason || "unknown") + ")", ep.truncated_stage || "-");
     }
     if (ep.error) {
       addKV(netDL, "Error", (ep.error.code || "") + " @ " + (ep.error.stage || "") + ": " + (ep.error.message || ""));

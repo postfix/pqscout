@@ -13,26 +13,27 @@ import (
 
 func ms(d time.Duration) time.Duration { return d.Round(time.Millisecond) }
 
-// Escalation 5/10/20 s, two retries, full-jitter sleeps [0,2s) then [0,4s).
+// Silent edge whose control also fails (silent-drop rule: base retry + one control, then
+// escalation): 5, 5, control 5, then 10 and 20 s; full-jitter sleeps [0,2s), [0,2s), [0,4s).
 func TestEscalation_IOTimeout_5_10_20_ThenCut(t *testing.T) {
 	srv := newClassicalSrv(func(i int, ch parsedWireClientHello) action { return silence() })
 	s, ctx, out := testScan(t, srv, 60*time.Second)
 	r := s.run(ctx, classicalRequest())
-	if r.kind != kCut || r.cut != model.ReasonIOTimeout || r.retries != 2 {
-		t.Fatalf("got kind=%v cut=%q retries=%d, want kCut io_timeout retries=2", r.kind, r.cut, r.retries)
+	if r.kind != kCut || r.cut != model.ReasonIOTimeout || r.retries != 3 {
+		t.Fatalf("got kind=%v cut=%q retries=%d, want kCut io_timeout retries=3 (base retry + 2 escalations)", r.kind, r.cut, r.retries)
 	}
-	if want := durations(5, 10, 20); !equalDur(srv.ioTimeouts, want) {
+	if want := durations(5, 5, 5, 10, 20); !equalDur(srv.ioTimeouts, want) {
 		t.Errorf("I/O timeouts = %v, want %v", srv.ioTimeouts, want)
 	}
-	if want := durations(1, 2); !equalDur(srv.clock.sleeps, want) {
-		t.Errorf("sleeps = %v, want [1s 2s] (rand .5 of [0,2s) and [0,4s))", srv.clock.sleeps)
+	if want := durations(1, 1, 2); !equalDur(srv.clock.sleeps, want) {
+		t.Errorf("sleeps = %v, want [1s 1s 2s] (rand .5 of [0,2s), [0,2s), [0,4s))", srv.clock.sleeps)
 	}
 	rec := recordsWhere(out, func(p model.ProbeRecord) bool { return p.Status == model.StatusTimeout })
 	if len(rec) != 1 || rec[0].Reason != model.ReasonIOTimeout || !rec[0].Connected {
 		t.Fatalf("want one timeout/io_timeout record, got %+v", out.Probes)
 	}
-	if srv.retryDials != 2 {
-		t.Errorf("retry-marked dials = %d, want 2", srv.retryDials)
+	if srv.retryDials != 4 {
+		t.Errorf("retry-marked dials = %d, want 4", srv.retryDials)
 	}
 }
 
@@ -92,7 +93,7 @@ func TestEscalation_TimeoutCappedByRemainingTarget(t *testing.T) {
 	srv.clock.randV = 0
 	s, ctx, _ := testScan(t, srv, 20*time.Second)
 	r := s.run(ctx, classicalRequest())
-	if want := durations(5, 10, 5); !equalDur(srv.ioTimeouts, want) {
+	if want := durations(5, 5, 5, 5); !equalDur(srv.ioTimeouts, want) { // base, base retry, control, escalation capped to the 5 s left
 		t.Fatalf("I/O timeouts = %v, want %v", srv.ioTimeouts, want)
 	}
 	if r.kind != kCut {
@@ -258,18 +259,18 @@ func TestUnsupportedIsNeverRetried(t *testing.T) {
 	}
 }
 
-// Pinned worked table, classical all-timeout path: 5 + 2 + 10 + 4 + 20 = 41 s with
-// waiting at most 6 s.
+// Pinned worked table, classical all-timeout path with a failing control: 5 + 2 + 5
+// (base retry) + 5 (control) + 2 + 10 + 4 + 20 = 53 s with waiting at most 8 s.
 func TestWorstCase_ClassicalTimeouts_Pinned(t *testing.T) {
 	srv := newClassicalSrv(func(i int, ch parsedWireClientHello) action { return silence() })
 	srv.clock.randV = 0.999
 	s, ctx, _ := testScan(t, srv, 60*time.Second)
 	s.run(ctx, classicalRequest())
-	if e := srv.clock.elapsed(); e > 41*time.Second || e < 40*time.Second {
-		t.Errorf("elapsed = %v, want about 41s", ms(e))
+	if e := srv.clock.elapsed(); e > 53*time.Second || e < 52*time.Second {
+		t.Errorf("elapsed = %v, want about 53s", ms(e))
 	}
-	if w := srv.clock.waited(); w > 6*time.Second {
-		t.Errorf("waited = %v, want <= 6s", w)
+	if w := srv.clock.waited(); w > 8*time.Second {
+		t.Errorf("waited = %v, want <= 8s", w)
 	}
 }
 

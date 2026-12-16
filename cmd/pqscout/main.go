@@ -124,13 +124,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	var discoveredTargets []model.Target
+	var discStats discover.Stats
 	if len(domains) > 0 {
 		ports, pErr := portscan.ParsePorts(opts.ports)
 		if pErr != nil {
 			_, _ = fmt.Fprintf(stderr, "error parsing --ports: %v\n", pErr)
 			return 3
 		}
-		discoveredTargets, _, err = discoverFunc(ctx, discover.Options{
+		discoveredTargets, discStats, err = discoverFunc(ctx, discover.Options{
 			Domains:        domains,
 			Ports:          ports,
 			IncludeQUIC:    opts.includeQUIC,
@@ -212,6 +213,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	scanReport := buildReport(scanStart, loadRes.SkippedNmapPorts, len(scanTargets), pol, endpoints)
+	if len(domains) > 0 {
+		scanReport.Metadata.Discovery = discoveryFunnel(discStats)
+	}
 
 	if opts.jsonOut != "" {
 		if err := writeReportFile(opts.jsonOut, func(w io.Writer) error {
@@ -250,6 +254,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return code
 }
 
+// discoveryFunnel converts the discovery stats to the report funnel.
+func discoveryFunnel(s discover.Stats) *model.Discovery {
+	return &model.Discovery{
+		DNSNames: s.SubdomainsFound, ResolvedNames: s.ResolvedNames, UnresolvedNames: s.SubdomainsFound - s.ResolvedNames,
+		UniqueIPs: s.UniquePublicIPs, IPsWithOpenPorts: s.IPsWithOpenPorts, Endpoints: s.OpenEndpoints,
+	}
+}
+
 func buildReport(scanStart time.Time, skippedNmapPorts, targetsTotal int, pol policy.Policy, endpoints []model.EndpointResult) model.ScanReport {
 	now := time.Now().UTC()
 	summary := model.Summary{
@@ -261,6 +273,7 @@ func buildReport(scanStart time.Time, skippedNmapPorts, targetsTotal int, pol po
 		Risk:             model.NewRiskCounts(),
 	}
 
+	reachableNames := make(map[string]struct{})
 	for i := range endpoints {
 		if endpoints[i].TLS != nil && endpoints[i].TLS.CAIssuer == "" && len(endpoints[i].TLS.CertChain) > 0 {
 			endpoints[i].TLS.CAIssuer = certinspect.ExtractCAIssuer(endpoints[i].TLS.CertChain[0])
@@ -269,6 +282,13 @@ func buildReport(scanStart time.Time, skippedNmapPorts, targetsTotal int, pol po
 		endpoints[i].Grade = policy.Evaluate(endpoints[i], pol, now)
 		endpoints[i].Remediation = policy.BuildRemediation(endpoints[i], pol)
 		countClass(&summary, endpoints[i])
+		if endpoints[i].Reachability == model.ReachReachable {
+			name := endpoints[i].Target.SNI
+			if name == "" {
+				name = endpoints[i].Target.Host
+			}
+			reachableNames[name] = struct{}{}
+		}
 		if endpoints[i].ProbesTruncated {
 			summary.Truncated++
 		}
@@ -321,6 +341,8 @@ func buildReport(scanStart time.Time, skippedNmapPorts, targetsTotal int, pol po
 			summary.Servers[endpoints[i].Server]++
 		}
 	}
+
+	summary.NamesReachable = len(reachableNames)
 
 	overridden := ""
 	if pol.TreatRejectedPQGroupAs != "" && pol.TreatRejectedPQGroupAs != policy.RejectedPQNonPQFinding {
