@@ -50,7 +50,7 @@ func TestServiceLinesInAllFormats(t *testing.T) {
 			"DNS names found=1721 | resolved=1500 | not resolving (not scanned)=221 | endpoints scanned (DNS names with at least one open service)=2 | services (name+port+protocol)=3 | probe targets (one IP per service)=9965 | unique public IPs=423 | IPs with open ports=400",
 			"Endpoints (DNS names): 2 | reachable: 2",
 			"Services (name+port+protocol): 3 | reachable: 2 | graded=1 errored=1 n/a=0 partial=0 unconfirmed=1 unreachable=0",
-			"Probe targets (IP+port+transport per service): 4 | reachable: 2",
+			"Probe targets (IP+port+transport per service): Total=4 Reachable=2 |",
 		} {
 			if !strings.Contains(s, want) {
 				t.Errorf("%s missing %q", name, want)

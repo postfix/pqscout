@@ -73,7 +73,7 @@ func (c *siteCtx) diagnosticsPages(services []*siteService) {
 		note := "-"
 		for _, t := range s.targets {
 			if t.CloudProvider != "" {
-				note, edge = edgeNote+" ("+t.CloudProvider+")", true
+				note, edge = edgeNote+" ("+model.CanonicalCloudProvider(t.CloudProvider)+")", true
 				break
 			}
 		}
@@ -301,7 +301,7 @@ func (c *siteCtx) indexBody(services []*siteService, groups []remediationGroup) 
 		}
 		return ""
 	})
-	prov := countsOr(sum.CloudProviders, services, func(e model.EndpointResult) string { return e.CloudProvider })
+	prov := countsOr(sum.CloudProviders, services, func(e model.EndpointResult) string { return model.CanonicalCloudProvider(e.CloudProvider) })
 	srv := countsOr(sum.Servers, services, func(e model.EndpointResult) string { return e.Server })
 	kexPass, total := sum.KEXHNDL[model.GradePass], sum.Total
 	pct := 0.0

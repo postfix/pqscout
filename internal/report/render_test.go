@@ -208,9 +208,9 @@ func TestWriteTableAndMarkdown_RiskCAProviderAndSNIFormatting(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Endpoint", "Protocol", "Provider", "Server", "CA Issuer", "Risk", "Risk Summary",
-		"Total=4 Reachable=4 | Grade: pass=1 warn=1 fail=1 unknown=0 | Risk: critical=0 high=1 medium=1 low=1 unknown=1 | Partial=0 | Errored=1",
+		"Probe targets (IP+port+transport per service): Total=4 Reachable=4 | Grade (graded probe targets): pass=1 warn=1 fail=1 unknown=0 | Risk (probe targets with data): critical=0 high=1 medium=1 low=1 unknown=1 | Partial=0 | Errored=1",
 		"CA Issuers: DigiCert (1), Let's Encrypt (1)",
-		"Cloud / CDN: AWS (CloudFront) (1), Cloudflare (1)",
+		"Cloud / CDN: AWS (CloudFront) (1), Cloudflare (CDN/WAF) (1)",
 		"Servers: cloudflare (1), nginx/1.24.0 (1)",
 		"[2001:db8::1]:443 (vhost.example.com)",
 		"Cloudflare",
@@ -246,12 +246,12 @@ func TestWriteTableAndMarkdown_RiskCAProviderAndSNIFormatting(t *testing.T) {
 		"| Let's Encrypt | 1 |",
 		"## Cloud / CDN Providers",
 		"| AWS (CloudFront) | 1 |",
-		"| Cloudflare | 1 |",
+		"| Cloudflare (CDN/WAF) | 1 |",
 		"## Servers",
 		"| cloudflare | 1 |",
 		"| nginx/1.24.0 | 1 |",
 		"| Endpoint | Protocol | Provider | Server | CA Issuer | Risk | Risk Summary |",
-		"| [2001:db8::1]:443 (vhost.example.com) | tls | Cloudflare | cloudflare | DigiCert | LOW (10/100) | Supports approved PQC key exchange (X25519MLKEM768). Certificates are valid through 2027-02-21. |",
+		"| [2001:db8::1]:443 (vhost.example.com) | tls | Cloudflare (CDN/WAF) | cloudflare | DigiCert | LOW (10/100) | Supports approved PQC key exchange (X25519MLKEM768). Certificates are valid through 2027-02-21. |",
 		"| mail.example.com:25 | smtp | AWS (CloudFront) | nginx/1.24.0 | Let's Encrypt | MEDIUM (30/100) | Partial PQC key-exchange protection: hybrid group not preferred. |",
 		"| [2001:db8::2]:22 | ssh | - | - | - | HIGH (55/100) | Exposed to harvest-now-decrypt-later attacks: no policy-approved PQC SSH key exchange is offered. Enable mlkem768x25519-sha256 on SSH. |",
 		`| down.example.com:443 | tls | - | - | - | UNKNOWN | Scan failed during tls_handshake (dial_error): connection refused \| timeout. Verify reachability and re-scan. |`,
@@ -485,5 +485,60 @@ func TestNoTruncatedLabelInMainView(t *testing.T) {
 	}
 	if !strings.Contains(renderAll(t, funnelReport(true))["html"], `"Partial (cut by "`) {
 		t.Errorf("html detail row must be 'Partial (cut by <reason>)'")
+	}
+}
+
+func TestMainViewSummaryNamesItsUnitInEveryHumanOutput(t *testing.T) {
+	rep := model.ScanReport{
+		SchemaVersion: model.SchemaVersion,
+		Metadata:      model.ScanMetadata{PolicyName: "nist", PolicyBase: "nist", ToolVersion: "t"},
+		Summary: model.Summary{Total: 4, Reachable: 3, Partial: 1, Errored: 2,
+			Overall: map[model.GradeStatus]int{model.GradePass: 1, model.GradeWarn: 1, model.GradeFail: 1},
+			Risk:    map[model.RiskLevel]int{model.RiskHigh: 2}},
+	}
+	want := "Probe targets (IP+port+transport per service): Total=4 Reachable=3 | Grade (graded probe targets): pass=1 warn=1 fail=1 unknown=0 | Risk (probe targets with data): critical=0 high=2 medium=0 low=0 unknown=0 | Partial=1 | Errored=2"
+	for name, out := range renderAll(t, rep) {
+		if name == "json" {
+			if !strings.Contains(out, `"total": 4`) || !strings.Contains(out, `"reachable": 3`) {
+				t.Errorf("json keys summary.total/reachable must stay")
+			}
+			continue
+		}
+		if !strings.Contains(strings.ReplaceAll(out, "&#43;", "+"), want) {
+			t.Errorf("%s missing unit-labelled summary line:\n%s", name, out)
+		}
+		if strings.Contains(out, "Summary: Total=") || strings.Contains(out, "Totals:** Total=") {
+			t.Errorf("%s still prints the ambiguous legacy summary line", name)
+		}
+		if strings.Count(out, "Probe targets") < 1 || strings.Count(out, "Total=4 Reachable=3") != 1 {
+			t.Errorf("%s must print Total/Reachable exactly once", name)
+		}
+	}
+}
+
+func TestMergedCloudProviderLabels(t *testing.T) {
+	rep := model.ScanReport{
+		SchemaVersion: model.SchemaVersion,
+		Summary: model.Summary{Total: 2, CloudProviders: map[string]int{
+			"Cloudflare": 3, "Cloudflare (CDN/WAF)": 2, "AWS (EC2)": 1, "AWS (CloudFront)": 4}},
+		Endpoints: []model.EndpointResult{
+			{Target: model.Target{Host: "1.1.1.1", Port: 443, Protocol: model.ProtocolTLS}, CloudProvider: "Cloudflare"}},
+	}
+	for name, out := range renderAll(t, rep) {
+		if name == "json" {
+			continue
+		}
+		if strings.Contains(out, "Cloudflare (3)") || strings.Contains(out, "Cloudflare (CDN/WAF) (2)") {
+			t.Errorf("%s still lists split Cloudflare labels", name)
+		}
+		if name == "table" && !strings.Contains(out, "Cloudflare (CDN/WAF) (5)") || name == "markdown" && !strings.Contains(out, "| Cloudflare (CDN/WAF) | 5 |") {
+			t.Errorf("%s missing merged Cloudflare count:\n%s", name, out)
+		}
+		if name == "table" && (!strings.Contains(out, "AWS (EC2) (1)") || !strings.Contains(out, "AWS (CloudFront) (4)")) {
+			t.Errorf("%s must keep AWS sub-products distinct", name)
+		}
+	}
+	if got := model.CanonicalCloudProvider("Cloudflare"); got != "Cloudflare (CDN/WAF)" {
+		t.Errorf("canonical = %q", got)
 	}
 }

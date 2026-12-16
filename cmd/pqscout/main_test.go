@@ -1154,8 +1154,8 @@ func TestBuildReport_CAIssuerAndCloudProviderAggregation(t *testing.T) {
 		t.Errorf("Summary.CAIssuers = %v, want %v", rep.Summary.CAIssuers, wantCAs)
 	}
 	wantProvs := map[string]int{
-		"Cloudflare":       2,
-		"AWS (CloudFront)": 1,
+		"Cloudflare (CDN/WAF)": 2,
+		"AWS (CloudFront)":     1,
 	}
 	if !reflect.DeepEqual(rep.Summary.CloudProviders, wantProvs) {
 		t.Errorf("Summary.CloudProviders = %v, want %v", rep.Summary.CloudProviders, wantProvs)

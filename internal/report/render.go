@@ -104,9 +104,6 @@ func WriteTable(w io.Writer, report model.ScanReport) error {
 			return err
 		}
 	}
-	if _, err := fmt.Fprintf(w, "Summary: %s\n", summaryMainLine(summary)); err != nil {
-		return err
-	}
 	if note := policyOverrideNote(report.Metadata); note != "" {
 		if _, err := fmt.Fprintf(w, "%s\n", note); err != nil {
 			return err
@@ -174,7 +171,6 @@ func WriteMarkdown(w io.Writer, report model.ScanReport) error {
 	for _, l := range funnelLines(report.Metadata, summary) {
 		fmt.Fprintf(&b, "- **%s**\n", l)
 	}
-	fmt.Fprintf(&b, "- **Totals:** %s\n", summaryMainLine(summary))
 	if note := policyOverrideNote(report.Metadata); note != "" {
 		fmt.Fprintf(&b, "- **%s**\n", note)
 	}
@@ -417,6 +413,13 @@ func normalizeSummary(s model.Summary) model.Summary {
 	s.AuthLifetime = ensureStatusCounts(s.AuthLifetime)
 	s.ClassicalHygiene = ensureStatusCounts(s.ClassicalHygiene)
 	s.Risk = ensureRiskCounts(s.Risk)
+	if len(s.CloudProviders) > 0 {
+		merged := make(map[string]int, len(s.CloudProviders))
+		for p, n := range s.CloudProviders {
+			merged[model.CanonicalCloudProvider(p)] += n
+		}
+		s.CloudProviders = merged
+	}
 	return s
 }
 
@@ -427,7 +430,7 @@ func projectEndpointRow(ep model.EndpointResult) endpointRow {
 		endpoint = fmt.Sprintf("%s (%s)", endpoint, ep.Target.SNI)
 	}
 
-	provider := strings.TrimSpace(ep.CloudProvider)
+	provider := model.CanonicalCloudProvider(strings.TrimSpace(ep.CloudProvider))
 	if provider == "" {
 		provider = "-"
 	}

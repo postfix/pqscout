@@ -341,7 +341,7 @@ func (c *siteCtx) servicesRows(services []*siteService, remIdx map[remediationGr
 		}
 		fmt.Fprintf(&b, "<tr class=\"data-row\" id=\"%s\" data-class=\"%s\" data-risk=\"%s\"><td class=\"mono\">%s</td><td>%s</td><td>%d</td><td>%s</td><td>%s</td><td class=\"summary-cell\">%s</td><td>%s</td><td>%s</td><td>%s</td></tr>\n",
 			s.anchor, esc(string(s.class)), esc(riskClass(rep)), esc(serviceLabel(s)), classTag(s.class), len(s.targets), grade, riskBadgeHTML(rep),
-			esc(formatRiskSummary(rep)), esc(pq), esc(ca), esc(orDash(rep.CloudProvider)))
+			esc(formatRiskSummary(rep)), esc(pq), esc(ca), esc(orDash(model.CanonicalCloudProvider(rep.CloudProvider))))
 		fmt.Fprintf(&b, "<tr class=\"detail-row\"><td colspan=\"9\"><details><summary>%d probe target(s), certificate and remediation</summary>", len(s.targets))
 		if rep.TLS != nil && len(rep.TLS.CertChain) > 0 {
 			l := rep.TLS.CertChain[0]
@@ -383,7 +383,7 @@ func (c *siteCtx) endpointsRows(names []*siteName) []string {
 		for _, s := range n.services {
 			for _, t := range s.targets {
 				if t.CloudProvider != "" {
-					provs[t.CloudProvider] = true
+					provs[model.CanonicalCloudProvider(t.CloudProvider)] = true
 				}
 			}
 			links = append(links, fmt.Sprintf("<a href=\"%s#%s\">%d/%s</a>", pageName("services", s.page), s.anchor, s.port, esc(string(s.proto))))

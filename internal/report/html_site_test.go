@@ -374,7 +374,7 @@ func TestSite_IndexOverviewContent(t *testing.T) {
 	files := builtSite(t)
 	idx := files["index.html"]
 	for _, w := range []string{
-		"Endpoints (DNS names): 3000", "Services (name+port+protocol): 10000", "Probe targets (IP+port+transport per service): 30000",
+		"Endpoints (DNS names): 3000", "Services (name+port+protocol): 10000", "Probe targets (IP+port+transport per service): Total=30000",
 		`class="kpi-card"`, `class="donut-svg"`, ">Probe targets</text>", "probe targets: KEX / HNDL pass",
 		"Services by class", `data-group="errored|port_closed"`, "CA issuers", "Cloud / CDN providers", "Servers", "Test CA", "Cloudflare",
 		"KEX / HNDL", "Auth Lifetime", "Classical Hygiene",

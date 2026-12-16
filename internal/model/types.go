@@ -404,3 +404,14 @@ type GradeVerdict struct {
 	AuthLifetime     DimensionGrade `json:"auth_lifetime"`
 	ClassicalHygiene DimensionGrade `json:"classical_hygiene"`
 }
+
+// CanonicalCloudProvider maps provider labels that name the same provider to one
+// label. IP-range detection yields the bare "Cloudflare" while HTTP-header
+// refinement yields "Cloudflare (CDN/WAF)" for the same kind of endpoint; sub-products
+// (AWS (EC2) vs AWS (CloudFront), Cloudflare Zero Trust) stay distinct.
+func CanonicalCloudProvider(p string) string {
+	if p == "Cloudflare" {
+		return "Cloudflare (CDN/WAF)"
+	}
+	return p
+}

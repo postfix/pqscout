@@ -114,7 +114,7 @@ Every page carries the tab bar Overview, Endpoints, Services, Diagnostics, Remed
 ```text
 PQC Perimeter Assessment Report
 Policy: nist (base: nist) | Tool: v0.3.0 | Scanned: 2026-12-10T18:59:56Z | Duration: 5228ms
-Summary: Total=3 Errored=0 Truncated=0 | Risk: critical=1 high=0 medium=2 low=0 unknown=0
+Probe targets (IP+port+transport per service): Total=3 Reachable=3 | Grade (graded probe targets): pass=2 warn=0 fail=1 unknown=0 | Risk (probe targets with data): critical=1 high=0 medium=2 low=0 unknown=0 | Partial=0
 CA Issuers: Google Trust Services (2), Amazon Trust Services (1)
 Cloud / CDN: AWS (CloudFront) (1), Cloudflare (CDN/WAF) (1), GCP / Google Frontend (1)
 Servers: cloudflare (1), gws (1), nginx/1.26.2 (1)
@@ -480,7 +480,7 @@ The HTML embeds a slimmed copy of the report: cert chains, cipher and group list
 - New endpoint keys `endpoint_class`, `reachability`, `diagnostic`, `probes[]`; `truncated_*` stay populated for `partial` endpoints.
 - `rate_limited` is no longer emitted as a `truncated_reason` (replaced by `throttle_exhausted`), and the `rate_limited` error code is superseded by the `throttled` status.
 - New `scan_metadata.discovery` object (keys `dns_names`, `resolved_names`, `unresolved_names`, `unique_ips`, `ips_with_open_ports`, `endpoints`), present only when targets came from `--domain` discovery; new summary key `names_reachable`. The legacy summary key `truncated` stays as an alias of `partial`.
-- Main-view summary lines show `total`, `reachable`, grade/risk counts, `partial`, and `errored` only when above 0; `Summary.Overall` and the dimension counts count only `graded` endpoints.
+- The main-view probe-target line is `Probe targets (IP+port+transport per service): Total=.. Reachable=.. | Grade (graded probe targets): ... | Risk (probe targets with data): ... | Partial=..` and is printed once in the table, markdown and HTML main views; the JSON keys `summary.total`/`summary.reachable` keep their legacy meaning (probe targets). It shows `total`, `reachable`, grade/risk counts, `partial`, and `errored` only when above 0; `Summary.Overall` and the dimension counts count only `graded` endpoints.
 - Unit names (additive keys, no existing key renamed): the JSON list `endpoints` and `summary.total`/`reachable` keep their legacy meaning and count probe targets (IP-level rows). New summary keys: `names` (endpoints, i.e. DNS names), `names_reachable` (existing), `endpoint_classes`, `services`, `services_reachable`, `service_classes`, `probe_targets` (equals `total`). Reports without them get the counts derived from `endpoints` when rendered.
 
 ---
@@ -501,3 +501,5 @@ Pipeline: `Discover (discover + portscan) / Load (targets) -> Scan (scanner + tl
 
 - Build, test, cross-compile & release guide: [BUILD.md](./BUILD.md)
 - Detailed design specification: [docs/designs/pqc-perimeter-assessment.md](./docs/designs/pqc-perimeter-assessment.md)
+
+- Cloud/CDN provider labels are canonicalised in one place (`model.CanonicalCloudProvider`): the IP-range label `Cloudflare` and the header-refined `Cloudflare (CDN/WAF)` are one provider, reported as `Cloudflare (CDN/WAF)` in counts, charts and remediation; sub-products (`AWS (EC2)`, `AWS (CloudFront)`, Zero Trust variants) stay distinct.

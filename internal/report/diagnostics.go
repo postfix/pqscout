@@ -43,7 +43,7 @@ func diagnosticRows(endpoints []model.EndpointResult) []diagRow {
 	for _, ep := range endpoints {
 		note := ""
 		if ep.CloudProvider != "" {
-			note = edgeNote + " (" + ep.CloudProvider + ")"
+			note = edgeNote + " (" + model.CanonicalCloudProvider(ep.CloudProvider) + ")"
 		}
 		class := string(ep.EffectiveClass())
 		before := len(rows)
@@ -110,13 +110,14 @@ func funnelLines(m model.ScanMetadata, s model.Summary) []string {
 		fmt.Sprintf("Services (name+port+protocol): %d | reachable: %d | graded=%d errored=%d n/a=%d partial=%d unconfirmed=%d unreachable=%d",
 			s.Services, s.ServicesReachable, s.ServiceClasses["graded"], s.ServiceClasses["errored"], s.ServiceClasses["n/a"],
 			s.ServiceClasses["partial"], s.ServiceClasses["unconfirmed"], s.ServiceClasses["unreachable"]),
-		fmt.Sprintf("Probe targets (IP+port+transport per service): %d | reachable: %d", s.Total, s.Reachable))
+		summaryMainLine(s))
 }
 
-// summaryMainLine is the main-view summary: total, reachable, grade counts, risk
-// counts, partial, and errored only when positive.
+// summaryMainLine is the probe-target line of the main view: total, reachable,
+// grade counts (graded probe targets), risk counts (probe targets with data),
+// partial, and errored only when positive. JSON keeps summary.total/reachable.
 func summaryMainLine(s model.Summary) string {
-	line := fmt.Sprintf("Total=%d Reachable=%d | Grade: pass=%d warn=%d fail=%d unknown=%d | Risk: critical=%d high=%d medium=%d low=%d unknown=%d | Partial=%d",
+	line := fmt.Sprintf("Probe targets (IP+port+transport per service): Total=%d Reachable=%d | Grade (graded probe targets): pass=%d warn=%d fail=%d unknown=%d | Risk (probe targets with data): critical=%d high=%d medium=%d low=%d unknown=%d | Partial=%d",
 		s.Total, s.Reachable,
 		s.Overall[model.GradePass], s.Overall[model.GradeWarn], s.Overall[model.GradeFail], s.Overall[model.GradeUnknown],
 		s.Risk[model.RiskCritical], s.Risk[model.RiskHigh], s.Risk[model.RiskMedium], s.Risk[model.RiskLow], s.Risk[model.RiskUnknown],

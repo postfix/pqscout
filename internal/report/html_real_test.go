@@ -3,6 +3,7 @@ package report
 import (
 	"encoding/json"
 	"os"
+	"strconv"
 	"testing"
 
 	"github.com/postfix/pqscout/internal/model"
@@ -48,5 +49,25 @@ func TestRenderRealSite(t *testing.T) {
 	}
 	if err := WriteHTMLSite(out, rep); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Manual check on a real scan: PQSCOUT_HTML_SRC=<report.json> PQSCOUT_CF_WANT=<merged Cloudflare count>.
+func TestRealReportMergesCloudflareLabels(t *testing.T) {
+	src, want := os.Getenv("PQSCOUT_HTML_SRC"), os.Getenv("PQSCOUT_CF_WANT")
+	if src == "" || want == "" {
+		t.Skip("PQSCOUT_HTML_SRC / PQSCOUT_CF_WANT not set")
+	}
+	raw, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rep model.ScanReport
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		t.Fatal(err)
+	}
+	got := normalizeSummary(rep.Summary).CloudProviders
+	if _, split := got["Cloudflare"]; split || strconv.Itoa(got["Cloudflare (CDN/WAF)"]) != want {
+		t.Fatalf("Cloudflare providers = %v, want only CDN/WAF=%s", got, want)
 	}
 }

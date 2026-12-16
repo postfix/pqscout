@@ -323,6 +323,7 @@ func buildReport(scanStart time.Time, skippedNmapPorts, targetsTotal int, pol po
 			}
 			summary.CAIssuers[endpoints[i].TLS.CAIssuer]++
 		}
+		endpoints[i].CloudProvider = model.CanonicalCloudProvider(endpoints[i].CloudProvider)
 		if endpoints[i].CloudProvider != "" {
 			if summary.CloudProviders == nil {
 				summary.CloudProviders = make(map[string]int)
