@@ -322,3 +322,128 @@ func TestPDFTopFindingsWrapsLongFixText(t *testing.T) {
 		}
 	}
 }
+
+// pdfUnitEp builds a graded probe target of service host:443/tls.
+func pdfUnitEp(host, ip, ca string, risk model.RiskLevel, kex, auth, hyg model.GradeStatus) model.EndpointResult {
+	return model.EndpointResult{
+		Target:        model.Target{Host: ip, Port: 443, Protocol: model.ProtocolTLS, SNI: host},
+		ResolvedIP:    ip,
+		EndpointClass: model.ClassGraded,
+		TLS:           &model.TLSResult{CAIssuer: ca},
+		Grade: model.GradeVerdict{Overall: model.GradeWarn, Risk: model.RiskAssessment{Level: risk, Score: 10},
+			KEXHNDL: model.DimensionGrade{Status: kex}, AuthLifetime: model.DimensionGrade{Status: auth}, ClassicalHygiene: model.DimensionGrade{Status: hyg}},
+	}
+}
+
+// Service a has two probe targets (low/pass and critical/fail), b one (high/pass), c is
+// unreachable. Per service: a = critical, fail; b = high, pass; graded = 2 of 3.
+func TestPDFUsesServicesAsOneUnitForVerdictRiskAndDimensions(t *testing.T) {
+	rep := model.ScanReport{Metadata: model.ScanMetadata{ToolVersion: "t", ScannedAt: time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)}}
+	rep.Endpoints = []model.EndpointResult{
+		pdfUnitEp("a.example.com", "192.0.2.1", "CA One", model.RiskLow, model.GradePass, model.GradePass, model.GradePass),
+		pdfUnitEp("a.example.com", "192.0.2.2", "CA One", model.RiskCritical, model.GradeFail, model.GradePass, model.GradeWarn),
+		pdfUnitEp("b.example.com", "192.0.2.3", "CA One", model.RiskHigh, model.GradePass, model.GradePass, model.GradePass),
+		{Target: model.Target{Host: "192.0.2.4", Port: 443, Protocol: model.ProtocolTLS, SNI: "c.example.com"}, EndpointClass: model.ClassUnreachable},
+	}
+	rep.Summary = summaryOf(rep)
+	d, err := buildPDF(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := "\n" + strings.Join(d.texts, "\n") + "\n"
+	for _, want := range []string{
+		"1 of 3 services PQC-ready",
+		"Risk at a glance (graded services)",
+		"2 graded services of 3 services; the rest could not be graded, see Diagnostics",
+		"Risk distribution (graded services)",
+		"PQC compliance dimensions (graded services)",
+		"critical 1, high 1 (services)",
+		"1 pass / 0 warn / 1 fail / 0 unknown", // KEX / HNDL
+		"2 pass / 0 warn / 0 fail / 0 unknown", // Auth lifetime
+		"1 pass / 1 warn / 0 fail / 0 unknown", // Classical hygiene: a = warn (worst), b = pass
+		"Certificate authorities (services)",
+		"\nCA One\n",
+		"A service with several IPs is shown by its worst IP; probe-target counts are in the JSON/HTML.",
+	} {
+		if !strings.Contains(all, want) {
+			t.Errorf("PDF text lacks %q", want)
+		}
+	}
+	if strings.Contains(all, "graded probe targets") {
+		t.Error("a probe-target figure label is left in the exec summary or cover")
+	}
+	// CA One is reported by 2 services (3 probe targets): the bar shows 2 and 100.0%.
+	if !strings.Contains(all, "\n2\n100.0%\n") {
+		t.Errorf("inventory counts services, want 2 / 100.0%% for CA One")
+	}
+}
+
+var pdfIntRe = regexp.MustCompile(`\b\d+\b`)
+
+// Every count on the cover and in the executive summary (except the discovery funnel's
+// probe-target tile) is a count of names or services, so none exceeds the services total.
+func TestPDFCoverAndSummaryCountsNeverExceedServices(t *testing.T) {
+	rep := pdfSyntheticReport()
+	d, err := buildPDF(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	services := map[string]bool{}
+	for _, ep := range rep.Endpoints {
+		services[model.ServiceKey(ep.Target)] = true
+	}
+	total := len(services)
+	first := func(s string, from int) int {
+		for i := from; i < len(d.texts); i++ {
+			if d.texts[i] == s {
+				return i
+			}
+		}
+		t.Fatalf("text %q not found", s)
+		return -1
+	}
+	coverEnd := first("Contents", 0)
+	sumStart := first("What was scanned", coverEnd)
+	sumEnd := first("Service classes", sumStart)
+	var shown []string
+	shown = append(shown, d.texts[:coverEnd]...)
+	for i := sumStart; i < sumEnd; i++ {
+		if i+1 < len(d.texts) && d.texts[i+1] == "probe targets" {
+			continue // funnel tile: the one place probe-target totals are shown
+		}
+		shown = append(shown, d.texts[i])
+	}
+	checked := 0
+	for _, s := range shown {
+		if strings.Contains(s, "UTC") {
+			continue
+		}
+		s = regexp.MustCompile(`\d+\.\d+%`).ReplaceAllString(s, "")
+		for _, m := range pdfIntRe.FindAllString(s, -1) {
+			n, _ := strconv.Atoi(m)
+			checked++
+			if n > total {
+				t.Errorf("%q shows %d > %d services", s, n, total)
+			}
+		}
+	}
+	if checked < 20 {
+		t.Errorf("only %d counts checked", checked)
+	}
+	// The risk legend of the cover sums to the graded services.
+	var sum, graded, ofTotal int
+	legend := regexp.MustCompile(`^(Critical|High|Medium|Low|Unknown) (\d+) \(`)
+	for _, s := range d.texts[:coverEnd] {
+		if m := legend.FindStringSubmatch(s); m != nil {
+			n, _ := strconv.Atoi(m[2])
+			sum += n
+		}
+		if m := regexp.MustCompile(`^(\d+) graded services of (\d+) services`).FindStringSubmatch(s); m != nil {
+			graded, _ = strconv.Atoi(m[1])
+			ofTotal, _ = strconv.Atoi(m[2])
+		}
+	}
+	if sum != graded || graded > ofTotal || ofTotal != total {
+		t.Errorf("risk legend sums to %d, graded %d, services %d (want legend == graded <= %d)", sum, graded, ofTotal, total)
+	}
+}

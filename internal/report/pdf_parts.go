@@ -103,10 +103,10 @@ func (d *pdfDoc) remediation() {
 		d.note("No remediation actions were generated.")
 		return
 	}
-	d.note("Probe targets are grouped by platform, ownership and priority; one set of steps fixes every probe target in a group. Counts are probe targets (one IP per service).")
+	d.note("Probe targets are grouped by platform, ownership and priority; one set of steps fixes every probe target in a group. Counts are probe targets (one IP per service); the service figures elsewhere count each service once.")
 	for i, g := range d.groups {
 		d.ensure(70)
-		title := fmt.Sprintf("[%s] %s (%s, %d)", g.Priority, g.Platform, formatOwnershipLabel(g.Ownership), g.Count)
+		title := fmt.Sprintf("[%s] %s (%s, %d probe targets)", g.Priority, g.Platform, formatOwnershipLabel(g.Ownership), g.Count)
 		d.mark("rem"+strconv.Itoa(i), title, 1)
 		d.fill(colTile)
 		d.p.RoundedRect(pdfMargin, d.y, pdfContentW, 17, 4, "1234", "F")
@@ -153,7 +153,7 @@ func (d *pdfDoc) remediation() {
 }
 
 // bars draws a labelled horizontal bar list of the top entries of counts.
-func (d *pdfDoc) bars(title string, counts map[string]int, color string, isPQC func(string) bool) {
+func (d *pdfDoc) bars(title string, counts map[string]int, base int, color string, isPQC func(string) bool) {
 	entries := sortedCounts(counts)
 	shown := min(len(entries), pdfInventoryTop)
 	d.ensure(40 + float64(shown)*13)
@@ -164,10 +164,6 @@ func (d *pdfDoc) bars(title string, counts map[string]int, color string, isPQC f
 		d.text(pdfMargin, d.y, pdfContentW, 11, "None detected.", "L")
 		d.y += 16
 		return
-	}
-	total := 0
-	for _, e := range entries {
-		total += e.Count
 	}
 	for _, e := range entries[:shown] {
 		c := color
@@ -184,7 +180,7 @@ func (d *pdfDoc) bars(title string, counts map[string]int, color string, isPQC f
 		d.ink(colInk)
 		d.text(pdfMargin+428, d.y, 40, 11, strconv.Itoa(e.Count), "R")
 		d.ink(colMuted)
-		d.text(pdfMargin+472, d.y, pdfContentW-472, 11, fmt.Sprintf("%.1f%%", float64(e.Count)/float64(total)*100), "R")
+		d.text(pdfMargin+472, d.y, pdfContentW-472, 11, fmt.Sprintf("%.1f%%", float64(e.Count)/float64(base)*100), "R")
 		d.y += 13
 	}
 	d.more(shown, len(entries), "entries")
@@ -193,26 +189,33 @@ func (d *pdfDoc) bars(title string, counts map[string]int, color string, isPQC f
 
 func (d *pdfDoc) inventory() {
 	d.section("inv", "Inventory")
-	d.note("Counts are probe targets (one IP per service) that reported the item; the percentage is the share of the listed total. Cloud / CDN provider labels are merged to one canonical name.")
-	ca, prov, srv := d.inventoryCounts()
-	d.bars("Certificate authorities", ca, colAccent, nil)
-	d.bars("Cloud / CDN providers", prov, "#0ea5e9", nil)
-	d.bars("Servers", srv, "#14b8a6", nil)
-	groups, pqc := map[string]int{}, map[string]bool{}
-	for _, s := range d.services {
-		for _, t := range s.targets {
-			if t.TLS == nil {
-				continue
-			}
-			for _, g := range t.TLS.SupportedGroups {
-				groups[g.Name]++
-				if g.IsPQC || g.IsHybrid {
-					pqc[g.Name] = true
-				}
+	d.note("Counts are services (name + port + protocol) with at least one probe target reporting the item; a service with several IPs counts once per item. The percentage is the share of the services that report any item of that kind. Cloud / CDN provider labels are merged to one canonical name.")
+	ca, caN := serviceCounts(d.services, func(e model.EndpointResult) []string {
+		if e.TLS != nil {
+			return one(e.TLS.CAIssuer)
+		}
+		return nil
+	})
+	prov, provN := serviceCounts(d.services, func(e model.EndpointResult) []string { return one(model.CanonicalCloudProvider(e.CloudProvider)) })
+	srv, srvN := serviceCounts(d.services, func(e model.EndpointResult) []string { return one(e.Server) })
+	pqc := map[string]bool{}
+	groups, grpN := serviceCounts(d.services, func(e model.EndpointResult) []string {
+		if e.TLS == nil {
+			return nil
+		}
+		var out []string
+		for _, g := range e.TLS.SupportedGroups {
+			out = append(out, g.Name)
+			if g.IsPQC || g.IsHybrid {
+				pqc[g.Name] = true
 			}
 		}
-	}
-	d.bars("TLS key-exchange groups offered (post-quantum groups in green)", groups, colAccent, func(n string) bool { return pqc[n] })
+		return out
+	})
+	d.bars("Certificate authorities (services)", ca, caN, colAccent, nil)
+	d.bars("Cloud / CDN providers (services)", prov, provN, "#0ea5e9", nil)
+	d.bars("Servers (services)", srv, srvN, "#14b8a6", nil)
+	d.bars("TLS key-exchange groups offered (services; post-quantum groups in green)", groups, grpN, colAccent, func(n string) bool { return pqc[n] })
 }
 
 func (d *pdfDoc) diagnostics() {

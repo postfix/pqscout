@@ -119,6 +119,7 @@ type pdfDoc struct {
 	p   *fpdf.Fpdf
 	rep model.ScanReport
 	sum model.Summary
+	st  pdfStats
 
 	services []*siteService
 	names    []*siteName
@@ -409,15 +410,73 @@ func (d *pdfDoc) more(shown, total int, what string) {
 	d.y += 14
 }
 
-// pqcReady counts services whose graded decisive probe target passes KEX / HNDL.
-func pqcReady(services []*siteService) int {
-	n := 0
+// pdfStats counts GRADED services (class graded), the one unit of the PDF's verdict,
+// risk distribution and compliance dimensions. A service's risk and each dimension
+// status are the worst among its graded probe targets, as in Top findings.
+type pdfStats struct {
+	graded int
+	ready  int // services whose worst KEX / HNDL status is pass
+	risk   map[model.RiskLevel]int
+	dims   [3]map[model.GradeStatus]int // KEX / HNDL, auth lifetime, classical hygiene
+}
+
+// worseStatus ranks fail > warn > unknown > pass.
+func worseStatus(a, b model.GradeStatus) model.GradeStatus {
+	rank := func(s model.GradeStatus) int {
+		switch s {
+		case model.GradeFail:
+			return 3
+		case model.GradeWarn:
+			return 2
+		case model.GradePass:
+			return 0
+		}
+		return 1
+	}
+	if rank(b) > rank(a) {
+		return b
+	}
+	return a
+}
+
+func serviceStats(services []*siteService) pdfStats {
+	st := pdfStats{risk: map[model.RiskLevel]int{}}
+	for i := range st.dims {
+		st.dims[i] = map[model.GradeStatus]int{}
+	}
 	for _, s := range services {
-		if s.class == model.ClassGraded && s.rep.Grade.KEXHNDL.Status == model.GradePass {
-			n++
+		if s.class != model.ClassGraded {
+			continue
+		}
+		var risk model.RiskLevel
+		var dim [3]model.GradeStatus
+		first := true
+		for _, t := range s.targets {
+			if t.EffectiveClass() != model.ClassGraded {
+				continue
+			}
+			g := t.Grade
+			cur := [3]model.GradeStatus{g.KEXHNDL.Status, g.AuthLifetime.Status, g.ClassicalHygiene.Status}
+			if first || severity(model.ClassGraded, riskOf(t)) < severity(model.ClassGraded, risk) {
+				risk = riskOf(t)
+			}
+			for i := range dim {
+				if first {
+					dim[i] = cur[i]
+				} else {
+					dim[i] = worseStatus(dim[i], cur[i])
+				}
+			}
+			first = false
+		}
+		st.graded++
+		st.risk[risk]++
+		for i := range dim {
+			st.dims[i][dim[i]]++
 		}
 	}
-	return n
+	st.ready = st.dims[0][model.GradePass]
+	return st
 }
 
 func pdfDuration(ms int64) string {
@@ -437,7 +496,7 @@ func (d *pdfDoc) tocPlan() []tocEntry {
 		{"rem", "Remediation plan", 0, true},
 	}
 	for i, g := range d.groups {
-		plan = append(plan, tocEntry{"rem" + strconv.Itoa(i), fmt.Sprintf("[%s] %s (%s, %d)", g.Priority, g.Platform, formatOwnershipLabel(g.Ownership), g.Count), 1, true})
+		plan = append(plan, tocEntry{"rem" + strconv.Itoa(i), fmt.Sprintf("[%s] %s (%s, %d probe targets)", g.Priority, g.Platform, formatOwnershipLabel(g.Ownership), g.Count), 1, true})
 	}
 	return append(plan,
 		tocEntry{"inv", "Inventory", 0, true},
@@ -527,6 +586,7 @@ func buildPDF(rep model.ScanReport) (*pdfDoc, error) {
 	d := &pdfDoc{rep: rep, sum: summaryOf(rep)}
 	d.services, d.names = buildSiteModel(rep.Endpoints)
 	d.groups = groupRemediations(rep.Endpoints)
+	d.st = serviceStats(d.services)
 	for pass := 0; pass < 4; pass++ {
 		if err := d.build(); err != nil {
 			return nil, err
@@ -635,7 +695,7 @@ func (d *pdfDoc) cover() {
 		d.text(pdfMargin, y, pdfContentW, 12, n, "L")
 	}
 
-	ready, total := pqcReady(d.services), d.sum.Services
+	ready, total := d.st.ready, d.sum.Services
 	d.fill(colTile)
 	p.RoundedRect(pdfMargin, 470, pdfContentW, 92, 8, "1234", "F")
 	d.fill(colAccent)
@@ -650,7 +710,7 @@ func (d *pdfDoc) cover() {
 	d.y = 600
 	d.font("B", 10)
 	d.ink(colInk)
-	d.text(pdfMargin, d.y, pdfContentW, 14, "Risk at a glance (graded probe targets)", "L")
+	d.text(pdfMargin, d.y, pdfContentW, 14, "Risk at a glance (graded services)", "L")
 	d.y += 20
 	d.riskBar()
 }
@@ -701,18 +761,30 @@ func (d *pdfDoc) contents() {
 	}
 }
 
-// countsOf returns the summary count map, or derives it from the services.
-func (d *pdfDoc) inventoryCounts() (ca, prov, srv map[string]int) {
-	ca = countsOr(d.sum.CAIssuers, d.services, func(e model.EndpointResult) string {
-		if e.TLS != nil {
-			return e.TLS.CAIssuer
+// serviceCounts counts the distinct SERVICES whose probe targets report each item, and
+// the number of services that report at least one item (the percentage base).
+func serviceCounts(services []*siteService, items func(model.EndpointResult) []string) (map[string]int, int) {
+	counts, withItem := map[string]int{}, 0
+	for _, s := range services {
+		seen := map[string]bool{}
+		for _, t := range s.targets {
+			for _, it := range items(t) {
+				if it != "" {
+					seen[it] = true
+				}
+			}
 		}
-		return ""
-	})
-	prov = countsOr(d.sum.CloudProviders, d.services, func(e model.EndpointResult) string { return model.CanonicalCloudProvider(e.CloudProvider) })
-	srv = countsOr(d.sum.Servers, d.services, func(e model.EndpointResult) string { return e.Server })
-	return
+		for it := range seen {
+			counts[it]++
+		}
+		if len(seen) > 0 {
+			withItem++
+		}
+	}
+	return counts, withItem
 }
+
+func one(v string) []string { return []string{v} }
 
 func (d *pdfDoc) summaryPage() {
 	d.section("summary", "Executive summary")
@@ -748,22 +820,30 @@ func (d *pdfDoc) summaryPage() {
 		}
 	}
 	d.y += 54
-	d.note("Units: an ENDPOINT is one DNS name. A SERVICE is a name plus port plus protocol (TLS and QUIC on one port are two services). A PROBE TARGET is one IP address probed for a service, so a name served from several IPs has several probe targets. Counts of risk and compliance below are per probe target; the PQC-ready figure is per service.")
+	d.note("Units: an ENDPOINT is one DNS name. A SERVICE is a name plus port plus protocol (TLS and QUIC on one port are two services). A PROBE TARGET is one IP address probed for a service, so a name served from several IPs has several probe targets.")
+	d.note("The verdict, the risk distribution and the compliance dimensions all count services.")
+	d.note("A service with several IPs is shown by its worst IP; probe-target counts are in the JSON/HTML.")
 	d.y += 8
 
 	// KPI tiles.
-	ca, prov, _ := d.inventoryCounts()
-	ready := pqcReady(d.services)
+	ca, _ := serviceCounts(d.services, func(e model.EndpointResult) []string {
+		if e.TLS != nil {
+			return one(e.TLS.CAIssuer)
+		}
+		return nil
+	})
+	prov, _ := serviceCounts(d.services, func(e model.EndpointResult) []string { return one(model.CanonicalCloudProvider(e.CloudProvider)) })
+	ready := d.st.ready
 	pct := 0.0
 	if s.Services > 0 {
 		pct = float64(ready) / float64(s.Services) * 100
 	}
-	critHigh := s.Risk[model.RiskCritical] + s.Risk[model.RiskHigh]
+	critHigh := d.st.risk[model.RiskCritical] + d.st.risk[model.RiskHigh]
 	tiles := []struct{ label, value, sub, color string }{
 		{"Endpoints", strconv.Itoa(s.Names), fmt.Sprintf("%d reachable", s.NamesReachable), colAccent},
 		{"Services", strconv.Itoa(s.Services), fmt.Sprintf("%d reachable", s.ServicesReachable), colAccent},
 		{"PQC-ready services", fmt.Sprintf("%.1f%%", pct), fmt.Sprintf("%d of %d services", ready, s.Services), colGood},
-		{"Critical + high risk", strconv.Itoa(critHigh), fmt.Sprintf("critical %d, high %d (probe targets)", s.Risk[model.RiskCritical], s.Risk[model.RiskHigh]), riskColors[model.RiskCritical]},
+		{"Critical + high risk", strconv.Itoa(critHigh), fmt.Sprintf("critical %d, high %d (services)", d.st.risk[model.RiskCritical], d.st.risk[model.RiskHigh]), riskColors[model.RiskCritical]},
 		{"Certificate authorities", strconv.Itoa(len(ca)), "distinct issuers", colAccent},
 		{"Cloud / CDN providers", strconv.Itoa(len(prov)), "distinct providers", colAccent},
 	}
@@ -791,15 +871,15 @@ func (d *pdfDoc) summaryPage() {
 	d.y += 2*58 + 12
 
 	// Risk distribution.
-	d.h2("Risk distribution (graded probe targets)")
+	d.h2("Risk distribution (graded services)")
 	d.riskBar()
 
 	// Compliance dimensions.
-	d.h2("PQC compliance dimensions (graded probe targets)")
+	d.h2("PQC compliance dimensions (graded services)")
 	dims := []struct {
 		label string
 		c     map[model.GradeStatus]int
-	}{{"KEX / HNDL", s.KEXHNDL}, {"Auth lifetime", s.AuthLifetime}, {"Classical hygiene", s.ClassicalHygiene}}
+	}{{"KEX / HNDL", d.st.dims[0]}, {"Auth lifetime", d.st.dims[1]}, {"Classical hygiene", d.st.dims[2]}}
 	for _, dm := range dims {
 		vs := make([]int, len(statusOrder))
 		cs := make([]string, len(statusOrder))
@@ -827,13 +907,13 @@ func (d *pdfDoc) summaryPage() {
 
 // riskBar draws the stacked risk-distribution bar and its legend at d.y.
 func (d *pdfDoc) riskBar() {
-	s := d.sum
+	s := d.st
 	levels := []model.RiskLevel{model.RiskCritical, model.RiskHigh, model.RiskMedium, model.RiskLow, model.RiskUnknown}
 	vals := make([]int, len(levels))
 	cols := make([]string, len(levels))
 	total := 0
 	for i, l := range levels {
-		vals[i], cols[i] = s.Risk[l], riskColor(l)
+		vals[i], cols[i] = s.risk[l], riskColor(l)
 		total += vals[i]
 	}
 	d.stackedBar(pdfMargin, d.y, pdfContentW, 14, vals, cols)
@@ -851,7 +931,11 @@ func (d *pdfDoc) riskBar() {
 		d.ink(colInk)
 		d.text(x+12, d.y, lw-14, 10, fmt.Sprintf("%s %d (%.1f%%)", strings.ToUpper(string(l)[:1])+string(l)[1:], vals[i], pc), "L")
 	}
-	d.y += 24
+	d.y += 14
+	d.font("", 8)
+	d.ink(colMuted)
+	d.text(pdfMargin, d.y, pdfContentW, 11, fmt.Sprintf("%d graded services of %d services; the rest could not be graded, see Diagnostics", d.st.graded, d.sum.Services), "L")
+	d.y += 18
 }
 
 // probeTargetCount is the probe-target count of the funnel: the discovery figure when present.
