@@ -31,3 +31,22 @@ func TestRenderRealReport(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Manual check on a real scan: PQSCOUT_HTML_SRC=<report.json> PQSCOUT_SITE_OUT=<dir>.
+func TestRenderRealSite(t *testing.T) {
+	src, out := os.Getenv("PQSCOUT_HTML_SRC"), os.Getenv("PQSCOUT_SITE_OUT")
+	if src == "" || out == "" {
+		t.Skip("PQSCOUT_HTML_SRC / PQSCOUT_SITE_OUT not set")
+	}
+	raw, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rep model.ScanReport
+	if err := json.Unmarshal(raw, &rep); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteHTMLSite(out, rep); err != nil {
+		t.Fatal(err)
+	}
+}

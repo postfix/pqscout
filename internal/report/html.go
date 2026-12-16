@@ -935,8 +935,8 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
       <div class="diag-block" id="diag-summary"></div>
       <div class="toolbar no-print">
         <div class="toolbar-row">
-          <input type="search" id="diag-filter-text" class="search-input" placeholder="Filter endpoints by name, IP, reason or evidence..." aria-label="Filter diagnostics">
-          <select id="diag-filter-class" class="filter-select" aria-label="Filter by endpoint class"><option value="">All Classes</option></select>
+          <input type="search" id="diag-filter-text" class="search-input" placeholder="Filter probe targets by name, IP, reason or evidence..." aria-label="Filter diagnostics">
+          <select id="diag-filter-class" class="filter-select" aria-label="Filter by probe target class"><option value="">All Classes</option></select>
         </div>
       </div>
       <div class="table-scroll"><table class="diag-table" id="diag-endpoints"></table></div>
@@ -1185,7 +1185,7 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     {
       label: "PQC-Ready (KEX Pass %)",
       value: kexPct + "%",
-      sub: kexPass + " of " + totalEndpoints + " KEX / HNDL pass",
+      sub: kexPass + " of " + totalEndpoints + " probe targets: KEX / HNDL pass",
       cls: totalEndpoints > 0 && kexPass === totalEndpoints ? "accent-good" : "accent-indigo"
     },
     {
@@ -1282,7 +1282,7 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     }, String(total)));
     svg.appendChild(svgEl("text", {
       x: cx, y: cy + 18, "text-anchor": "middle", "font-size": "12", "font-weight": "600", fill: "#64748b"
-    }, total === 1 ? "Endpoint" : "Endpoints"));
+    }, total === 1 ? "Probe target" : "Probe targets"));
 
     container.appendChild(svg);
 
@@ -2096,8 +2096,8 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     const classCounts = new Map();
     for (const ep of endpoints) { classCounts.set(epClass(ep), (classCounts.get(epClass(ep)) || 0) + 1); }
     const counts = Array.from(classCounts, ([k, v]) => k + "=" + v).join("  ");
-    box.appendChild(el("h2", null, "Why endpoints are not graded"));
-    box.appendChild(el("p", { class: "diag-note" }, "Endpoints by class: " + counts + " (total " + endpoints.length + ")"));
+    box.appendChild(el("h2", null, "Why probe targets are not graded"));
+    box.appendChild(el("p", { class: "diag-note" }, "Probe targets by class: " + counts + " (total " + endpoints.length + ")"));
     if (endpoints.some(ep => ep.cloud_provider)) {
       box.appendChild(el("p", { class: "diag-note" }, "CDN / cloud-fronted endpoints: " + EDGE_NOTE + "."));
     }

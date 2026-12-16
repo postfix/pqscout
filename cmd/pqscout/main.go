@@ -234,9 +234,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	if opts.htmlOut != "" {
-		if err := writeReportFile(opts.htmlOut, func(w io.Writer) error {
-			return report.WriteHTML(w, scanReport)
-		}); err != nil {
+		var err error
+		if report.IsHTMLSitePath(opts.htmlOut) {
+			err = report.WriteHTMLSite(opts.htmlOut, scanReport)
+		} else {
+			err = writeReportFile(opts.htmlOut, func(w io.Writer) error {
+				return report.WriteHTML(w, scanReport)
+			})
+		}
+		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "error writing HTML report %q: %v\n", opts.htmlOut, err)
 			return 3
 		}
@@ -509,7 +515,7 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, []string, int, boo
 	fs.StringVar(&opts.format, "format", "table", "Stdout output format (table, markdown, json, html)")
 	fs.StringVar(&opts.jsonOut, "json-out", "", "Optional file path for JSON report")
 	fs.StringVar(&opts.mdOut, "md-out", "", "Optional file path for Markdown report")
-	fs.StringVar(&opts.htmlOut, "html-out", "", "Optional file path for self-contained HTML executive report")
+	fs.StringVar(&opts.htmlOut, "html-out", "", "Optional HTML report: a .html file path writes one self-contained page; a directory (existing, ending in /, or without a .html suffix) writes a multi-page static site")
 	fs.IntVar(&opts.concurrency, "concurrency", 16, "Max concurrent target lanes")
 	fs.DurationVar(&opts.perHostDelay, "per-host-delay", 25*time.Millisecond, "Minimum delay between probes to the same IP")
 	fs.DurationVar(&opts.timeout, "timeout", 5*time.Second, "Per-probe dial and I/O timeout")

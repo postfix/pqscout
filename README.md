@@ -96,6 +96,20 @@ Generate a single self-contained offline HTML5 report with executive KPI cards, 
 
 ![pqscout Executive HTML Report](./docs/images/html-report.png)
 
+### Multi-page HTML site (`--html-out DIR`)
+`--html-out` has two modes. When the path ends in `.html` it writes the single self-contained page above (unchanged). Otherwise (an existing directory, a path ending in `/`, or any path without a `.html` suffix) it writes a static multi-page site into that directory (the directory is created; its parent must exist), meant for scans too big for one page:
+
+| File | Content |
+| --- | --- |
+| `index.html` | funnel, the three-level counts (endpoints = DNS names, services, probe targets), KPI cards, risk and compliance charts, CA / provider / server top lists, service-class summary with the grouped reason table, and the top 30 remediation groups |
+| `endpoints-NNN.html` | one row per DNS name (200 per page): services, worst class and risk, providers, links to its services |
+| `services-NNN.html` | one row per service name+port+protocol (500 per page): class, probe targets, grade, risk, PQ group result, CA, provider; an expandable `<details>` lists the probe targets (IP, class, diagnostic, retries), the leaf certificate (subject, issuer, expiry, chain length) and the remediation reference |
+| `diagnostics-NNN.html` | non-graded services only (200 per page); page 1 holds the counts grouped by class and reason; each row expands to its probes (stage, group, status, reason, evidence, retries) |
+| `remediation.html` | the full remediation plan |
+| `style.css` | shared stylesheet (same theme as the single page) |
+
+Every page carries the tab bar Overview, Endpoints, Services, Diagnostics, Remediation with the current tab highlighted, a "Back to overview" link and, on paged lists, Prev / Next and a page index. Lists are sorted worst first (errored and critical, then high, partial, n/a, unconfirmed, unreachable, then medium and low), then by name. A page is closed early at about 2 MB, so no page grows past a few MB. The site uses relative links and no JavaScript: open `index.html` from disk, or use the browser's print dialog for a PDF.
+
 ### Example Terminal Output
 ```text
 PQC Perimeter Assessment Report
@@ -309,7 +323,7 @@ classical_hygiene:
 | `--format` | `table` | Stdout format: `table`, `markdown`, `json`, or `html`. |
 | `--json-out` | `""` | Write canonical JSON (`schema_version: "1.1"`) report with full details to file. |
 | `--md-out` | `""` | Write Markdown summary report to file. |
-| `--html-out` | `""` | Write self-contained single-page executive HTML dashboard report to file. |
+| `--html-out` | `""` | HTML report: a path ending in `.html` writes one self-contained executive page; a directory (existing, ending in `/`, or without a `.html` suffix) writes the multi-page static site (see "Multi-page HTML site"). |
 | `--no-cloud-detect` | `false` | Disable Cloud/CDN/Gateway IP, CNAME, PTR, and HTTP header attribution. |
 | `--no-http-probe` | `false` | Disable the single non-redirecting `HEAD /` TLS probe used for gateway & web server header detection. |
 | `--concurrency` | `16` | Maximum concurrent worker goroutines (`> 0`; at most 1 active target per IP lane). |
@@ -452,7 +466,7 @@ Status folds upward with one precedence. A service is `graded` when at least one
 
 ### HTML size
 
-The HTML embeds a slimmed copy of the report: cert chains, cipher and group lists, grades and remediation plans are stored once in a lookup table that the page expands at load, probes are dropped from graded endpoints (the Diagnostics tab lists only non-graded ones), and the unused per-endpoint `scanned_at` is dropped. The JSON, markdown and table outputs are unchanged. On a 10,000-probe-target scan the embedded data is about a fifth of the naive size.
+The HTML embeds a slimmed copy of the report: cert chains, cipher and group lists, grades and remediation plans are stored once in a lookup table that the page expands at load, probes are dropped from graded endpoints (the Diagnostics tab lists only non-graded ones). For very large scans use the multi-page site instead, which splits the data over pages of bounded size, and the unused per-endpoint `scanned_at` is dropped. The JSON, markdown and table outputs are unchanged. On a 10,000-probe-target scan the embedded data is about a fifth of the naive size.
 
 ### Compatibility with schema 1.0
 

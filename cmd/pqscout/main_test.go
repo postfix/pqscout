@@ -1543,3 +1543,36 @@ func TestRun_DomainPassesDNSOptionsToDiscovery(t *testing.T) {
 		t.Errorf("defaults = %v/%d, want none/0", got.DNSServers, got.DNSConcurrency)
 	}
 }
+
+func TestE2EHTMLOutDirectoryWritesMultiPageSite(t *testing.T) {
+	now := time.Now().UTC()
+	pki := generateTestPKI(t, "site.example.test", now.Add(-time.Hour), now.Add(365*24*time.Hour))
+	port := startLoopbackTLS(t, &tls.Config{
+		Certificates: []tls.Certificate{pki.leafCert},
+		MinVersion:   tls.VersionTLS13,
+		MaxVersion:   tls.VersionTLS13,
+	})
+	dir := t.TempDir()
+	caFile := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(caFile, pki.rootPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	site := filepath.Join(dir, "site")
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{
+		"--ca-bundle", caFile, "--per-host-delay", "0s", "--format", "table", "--html-out", site,
+		fmt.Sprintf("tls://127.0.0.1:%d?sni=site.example.test", port),
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d; stderr=%s", code, stderr.String())
+	}
+	for _, n := range []string{"index.html", "endpoints-001.html", "services-001.html", "diagnostics-001.html", "remediation.html", "style.css"} {
+		if _, err := os.Stat(filepath.Join(site, n)); err != nil {
+			t.Errorf("site lacks %s: %v", n, err)
+		}
+	}
+	b, _ := os.ReadFile(filepath.Join(site, "services-001.html"))
+	if !strings.Contains(string(b), "site.example.test:") {
+		t.Errorf("services page does not list the scanned service")
+	}
+}
