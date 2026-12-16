@@ -62,7 +62,7 @@ func WriteJSON(w io.Writer, report model.ScanReport) error {
 	if report.SchemaVersion == "" {
 		report.SchemaVersion = model.SchemaVersion
 	}
-	report.Summary = normalizeSummary(report.Summary)
+	report.Summary = summaryOf(report)
 	if report.Endpoints == nil {
 		report.Endpoints = []model.EndpointResult{}
 	}
@@ -86,7 +86,7 @@ func ensureRiskCounts(in map[model.RiskLevel]int) map[model.RiskLevel]int {
 }
 
 func WriteTable(w io.Writer, report model.ScanReport) error {
-	summary := normalizeSummary(report.Summary)
+	summary := summaryOf(report)
 	scanned := ""
 	if !report.Metadata.ScannedAt.IsZero() {
 		scanned = report.Metadata.ScannedAt.UTC().Format(time.RFC3339)
@@ -159,7 +159,7 @@ func WriteTable(w io.Writer, report model.ScanReport) error {
 }
 
 func WriteMarkdown(w io.Writer, report model.ScanReport) error {
-	summary := normalizeSummary(report.Summary)
+	summary := summaryOf(report)
 	scanned := ""
 	if !report.Metadata.ScannedAt.IsZero() {
 		scanned = report.Metadata.ScannedAt.UTC().Format(time.RFC3339)
@@ -394,6 +394,21 @@ func formatOwnershipLabel(ownership string) string {
 	default:
 		return ownership
 	}
+}
+
+// summaryOf is the report summary with count maps initialised and, for reports that
+// predate the service counters, the name/service/probe-target counters derived from
+// the endpoints. A recorded names_reachable is kept.
+func summaryOf(r model.ScanReport) model.Summary {
+	s := normalizeSummary(r.Summary)
+	if s.Services == 0 && len(r.Endpoints) > 0 {
+		keep := s.NamesReachable
+		s.ApplyServices(r.Endpoints)
+		if keep > 0 {
+			s.NamesReachable = keep
+		}
+	}
+	return s
 }
 
 func normalizeSummary(s model.Summary) model.Summary {

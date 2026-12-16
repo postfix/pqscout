@@ -440,7 +440,19 @@ For context, `testssl.sh` tolerates a limited number of socket and OpenSSL failu
 
 ### Discovery funnel
 
-With `--domain`, every output (table, markdown, HTML, JSON `scan_metadata.discovery`) opens with the funnel: DNS names found, resolved (unique names with at least one public IP), not resolving (names minus resolved), unique public IPs, IPs with at least one open scanned port, and endpoints (host + port + transport + SNI). The endpoint line follows with total endpoints, reachable endpoints and the number of names with at least one reachable endpoint (`summary.names_reachable`). Names that do not resolve (they no longer exist) are counted, not scanned. With `--targets` or nmap input there is no discovery, so the funnel is omitted. Results cut short are labelled "Partial", not "Truncated".
+With `--domain`, every output (table, markdown, HTML, JSON `scan_metadata.discovery`) opens with the funnel: DNS names found, resolved (unique names with at least one public IP), not resolving (names minus resolved, counted but not scanned), endpoints scanned (DNS names with at least one open service), services (name + port + protocol), probe targets (one IP per service), unique public IPs, and IPs with at least one open scanned port. Three count lines follow: `Endpoints (DNS names)`, `Services (name+port+protocol)` (with reachable and per-class counts) and `Probe targets (IP+port+transport per service)`. With `--targets` or nmap input there is no discovery, so the funnel line is omitted but the three count lines remain. Results cut short are labelled "Partial", not "Truncated".
+
+#### Endpoint, service and probe target
+
+- **Endpoint** is a DNS name, the scan input (an IP literal counts as its own name).
+- **Service** is DNS name + port + protocol. TLS and QUIC on the same port are two services; every IP behind the name is a probe target of the one service. Example: `access.example.com:443/tls` behind two IPs is 1 service and 2 probe targets.
+- **Probe target** is what is actually probed: IP + port + transport + SNI.
+
+Status folds upward with one precedence. A service is `graded` when at least one of its probe targets is graded and none is `errored` or `partial`; otherwise the worst wins: `errored` > `partial` > `n/a` > `unconfirmed` > `unreachable`. An endpoint takes the same fold over its services. A service or endpoint is reachable when its class is `graded`, `errored`, `n/a` or `partial`.
+
+### HTML size
+
+The HTML embeds a slimmed copy of the report: cert chains, cipher and group lists, grades and remediation plans are stored once in a lookup table that the page expands at load, probes are dropped from graded endpoints (the Diagnostics tab lists only non-graded ones), and the unused per-endpoint `scanned_at` is dropped. The JSON, markdown and table outputs are unchanged. On a 10,000-probe-target scan the embedded data is about a fifth of the naive size.
 
 ### Compatibility with schema 1.0
 
@@ -455,6 +467,7 @@ With `--domain`, every output (table, markdown, HTML, JSON `scan_metadata.discov
 - `rate_limited` is no longer emitted as a `truncated_reason` (replaced by `throttle_exhausted`), and the `rate_limited` error code is superseded by the `throttled` status.
 - New `scan_metadata.discovery` object (keys `dns_names`, `resolved_names`, `unresolved_names`, `unique_ips`, `ips_with_open_ports`, `endpoints`), present only when targets came from `--domain` discovery; new summary key `names_reachable`. The legacy summary key `truncated` stays as an alias of `partial`.
 - Main-view summary lines show `total`, `reachable`, grade/risk counts, `partial`, and `errored` only when above 0; `Summary.Overall` and the dimension counts count only `graded` endpoints.
+- Unit names (additive keys, no existing key renamed): the JSON list `endpoints` and `summary.total`/`reachable` keep their legacy meaning and count probe targets (IP-level rows). New summary keys: `names` (endpoints, i.e. DNS names), `names_reachable` (existing), `endpoint_classes`, `services`, `services_reachable`, `service_classes`, `probe_targets` (equals `total`). Reports without them get the counts derived from `endpoints` when rendered.
 
 ---
 

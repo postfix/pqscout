@@ -2,7 +2,6 @@ package report
 
 import (
 	"bytes"
-	"encoding/json"
 	"regexp"
 	"strings"
 	"testing"
@@ -240,10 +239,7 @@ func TestWriteHTML_StructureSelfContainedAndDashboard(t *testing.T) {
 
 	// Embedded JSON round-trips accurately into model.ScanReport.
 	rawJSON := extractEmbeddedReportJSON(t, out)
-	var decoded model.ScanReport
-	if err := json.Unmarshal([]byte(rawJSON), &decoded); err != nil {
-		t.Fatalf("json.Unmarshal embedded report JSON: %v", err)
-	}
+	decoded := decodeEmbedded(t, rawJSON)
 	if decoded.SchemaVersion != model.SchemaVersion {
 		t.Errorf("decoded.SchemaVersion = %q, want %q", decoded.SchemaVersion, model.SchemaVersion)
 	}
@@ -298,10 +294,7 @@ func TestWriteHTML_XSSAndScriptBreakoutEscaping(t *testing.T) {
 
 	// Verify the embedded JSON still unmarshals cleanly back to the exact untrusted strings.
 	rawJSON := extractEmbeddedReportJSON(t, out)
-	var decoded model.ScanReport
-	if err := json.Unmarshal([]byte(rawJSON), &decoded); err != nil {
-		t.Fatalf("json.Unmarshal embedded JSON with XSS payloads: %v", err)
-	}
+	decoded := decodeEmbedded(t, rawJSON)
 	if decoded.Endpoints[0].Server != xssPayload {
 		t.Errorf("decoded Server = %q, want %q", decoded.Endpoints[0].Server, xssPayload)
 	}
@@ -318,10 +311,7 @@ func TestWriteHTML_EmptyReport(t *testing.T) {
 	out := buf.String()
 	rawJSON := extractEmbeddedReportJSON(t, out)
 
-	var decoded model.ScanReport
-	if err := json.Unmarshal([]byte(rawJSON), &decoded); err != nil {
-		t.Fatalf("json.Unmarshal empty embedded JSON: %v", err)
-	}
+	decoded := decodeEmbedded(t, rawJSON)
 	if decoded.SchemaVersion != model.SchemaVersion {
 		t.Errorf("decoded.SchemaVersion = %q, want %q", decoded.SchemaVersion, model.SchemaVersion)
 	}
@@ -394,10 +384,7 @@ func TestWriteHTML_RemediationActionPlanAndDrawer(t *testing.T) {
 	}
 
 	rawJSON := extractEmbeddedReportJSON(t, out)
-	var decoded model.ScanReport
-	if err := json.Unmarshal([]byte(rawJSON), &decoded); err != nil {
-		t.Fatalf("json.Unmarshal: %v", err)
-	}
+	decoded := decodeEmbedded(t, rawJSON)
 	if decoded.Endpoints[3].Remediation == nil || decoded.Endpoints[3].Remediation.VendorContact == "" {
 		t.Errorf("decoded remediation missing VendorContact: %+v", decoded.Endpoints[3].Remediation)
 	}

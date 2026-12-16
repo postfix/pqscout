@@ -165,27 +165,33 @@ type Discovery struct {
 }
 
 type Summary struct {
-	Total            int                 `json:"total"`
-	Reachable        int                 `json:"reachable"` // graded + errored + n/a + partial
-	Graded           int                 `json:"graded"`
-	Errored          int                 `json:"errored"` // class errored only
-	NA               int                 `json:"n_a"`
-	Partial          int                 `json:"partial"`
-	Unconfirmed      int                 `json:"unconfirmed"`
-	Unreachable      int                 `json:"unreachable"`
-	Rejected         int                 `json:"rejected"`          // probe-level, final status only
-	Throttled        int                 `json:"throttled"`         // probe-level, final status only
-	PQIntolerant     int                 `json:"pq_intolerant"`     // probe-level, final status only
-	Truncated        int                 `json:"truncated"`         // legacy alias of partial; kept for compatibility
-	NamesReachable   int                 `json:"names_reachable"`   // unique SNI/host names with at least one reachable endpoint
-	Risk             map[RiskLevel]int   `json:"risk"`              // all 5 keys initialized to 0
-	Overall          map[GradeStatus]int `json:"overall"`           // all 4 keys initialized to 0
-	KEXHNDL          map[GradeStatus]int `json:"kex_hndl"`          // all 4 keys initialized to 0
-	AuthLifetime     map[GradeStatus]int `json:"auth_lifetime"`     // all 4 keys initialized to 0
-	ClassicalHygiene map[GradeStatus]int `json:"classical_hygiene"` // all 4 keys initialized to 0
-	CAIssuers        map[string]int      `json:"ca_issuers,omitempty"`
-	CloudProviders   map[string]int      `json:"cloud_providers,omitempty"`
-	Servers          map[string]int      `json:"servers,omitempty"`
+	Total             int                 `json:"total"`
+	Reachable         int                 `json:"reachable"` // graded + errored + n/a + partial
+	Graded            int                 `json:"graded"`
+	Errored           int                 `json:"errored"` // class errored only
+	NA                int                 `json:"n_a"`
+	Partial           int                 `json:"partial"`
+	Unconfirmed       int                 `json:"unconfirmed"`
+	Unreachable       int                 `json:"unreachable"`
+	Rejected          int                 `json:"rejected"`        // probe-level, final status only
+	Throttled         int                 `json:"throttled"`       // probe-level, final status only
+	PQIntolerant      int                 `json:"pq_intolerant"`   // probe-level, final status only
+	Truncated         int                 `json:"truncated"`       // legacy alias of partial; kept for compatibility
+	NamesReachable    int                 `json:"names_reachable"` // unique SNI/host names with at least one reachable probe target
+	Names             int                 `json:"names"`           // endpoints in user vocabulary: unique DNS names scanned
+	Services          int                 `json:"services"`        // unique name+port+protocol
+	ServicesReachable int                 `json:"services_reachable"`
+	ServiceClasses    map[string]int      `json:"service_classes"`   // service count per class (all 6 classes)
+	NameClasses       map[string]int      `json:"endpoint_classes"`  // endpoint (DNS name) count per class
+	ProbeTargets      int                 `json:"probe_targets"`     // IP+port+transport+SNI probed; equals total
+	Risk              map[RiskLevel]int   `json:"risk"`              // all 5 keys initialized to 0
+	Overall           map[GradeStatus]int `json:"overall"`           // all 4 keys initialized to 0
+	KEXHNDL           map[GradeStatus]int `json:"kex_hndl"`          // all 4 keys initialized to 0
+	AuthLifetime      map[GradeStatus]int `json:"auth_lifetime"`     // all 4 keys initialized to 0
+	ClassicalHygiene  map[GradeStatus]int `json:"classical_hygiene"` // all 4 keys initialized to 0
+	CAIssuers         map[string]int      `json:"ca_issuers,omitempty"`
+	CloudProviders    map[string]int      `json:"cloud_providers,omitempty"`
+	Servers           map[string]int      `json:"servers,omitempty"`
 }
 
 type ScanReport struct {

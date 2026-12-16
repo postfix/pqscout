@@ -102,10 +102,15 @@ func writeMarkdownDiagnostics(b *strings.Builder, rep model.ScanReport) {
 func funnelLines(m model.ScanMetadata, s model.Summary) []string {
 	var out []string
 	if d := m.Discovery; d != nil {
-		out = append(out, fmt.Sprintf("Discovery: DNS names=%d | resolved=%d | not resolving (not scanned)=%d | unique public IPs=%d | IPs with open ports=%d | endpoints=%d",
-			d.DNSNames, d.ResolvedNames, d.UnresolvedNames, d.UniqueIPs, d.IPsWithOpenPorts, d.Endpoints))
+		out = append(out, fmt.Sprintf("Discovery: DNS names found=%d | resolved=%d | not resolving (not scanned)=%d | endpoints scanned (DNS names with at least one open service)=%d | services (name+port+protocol)=%d | probe targets (one IP per service)=%d | unique public IPs=%d | IPs with open ports=%d",
+			d.DNSNames, d.ResolvedNames, d.UnresolvedNames, s.Names, s.Services, d.Endpoints, d.UniqueIPs, d.IPsWithOpenPorts))
 	}
-	return append(out, fmt.Sprintf("Endpoints: %d | reachable: %d | names with a reachable endpoint: %d", s.Total, s.Reachable, s.NamesReachable))
+	return append(out,
+		fmt.Sprintf("Endpoints (DNS names): %d | reachable: %d", s.Names, s.NamesReachable),
+		fmt.Sprintf("Services (name+port+protocol): %d | reachable: %d | graded=%d errored=%d n/a=%d partial=%d unconfirmed=%d unreachable=%d",
+			s.Services, s.ServicesReachable, s.ServiceClasses["graded"], s.ServiceClasses["errored"], s.ServiceClasses["n/a"],
+			s.ServiceClasses["partial"], s.ServiceClasses["unconfirmed"], s.ServiceClasses["unreachable"]),
+		fmt.Sprintf("Probe targets (IP+port+transport per service): %d | reachable: %d", s.Total, s.Reachable))
 }
 
 // summaryMainLine is the main-view summary: total, reachable, grade counts, risk

@@ -273,7 +273,6 @@ func buildReport(scanStart time.Time, skippedNmapPorts, targetsTotal int, pol po
 		Risk:             model.NewRiskCounts(),
 	}
 
-	reachableNames := make(map[string]struct{})
 	for i := range endpoints {
 		if endpoints[i].TLS != nil && endpoints[i].TLS.CAIssuer == "" && len(endpoints[i].TLS.CertChain) > 0 {
 			endpoints[i].TLS.CAIssuer = certinspect.ExtractCAIssuer(endpoints[i].TLS.CertChain[0])
@@ -282,13 +281,6 @@ func buildReport(scanStart time.Time, skippedNmapPorts, targetsTotal int, pol po
 		endpoints[i].Grade = policy.Evaluate(endpoints[i], pol, now)
 		endpoints[i].Remediation = policy.BuildRemediation(endpoints[i], pol)
 		countClass(&summary, endpoints[i])
-		if endpoints[i].Reachability == model.ReachReachable {
-			name := endpoints[i].Target.SNI
-			if name == "" {
-				name = endpoints[i].Target.Host
-			}
-			reachableNames[name] = struct{}{}
-		}
 		if endpoints[i].ProbesTruncated {
 			summary.Truncated++
 		}
@@ -342,7 +334,7 @@ func buildReport(scanStart time.Time, skippedNmapPorts, targetsTotal int, pol po
 		}
 	}
 
-	summary.NamesReachable = len(reachableNames)
+	summary.ApplyServices(endpoints)
 
 	overridden := ""
 	if pol.TreatRejectedPQGroupAs != "" && pol.TreatRejectedPQGroupAs != policy.RejectedPQNonPQFinding {

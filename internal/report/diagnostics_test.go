@@ -77,6 +77,8 @@ func TestMainViewShowsOnlyTotalReachableGradeRiskPartialAndErroredWhenPositive(t
 		if i := strings.Index(head, "Diagnostics"); i >= 0 {
 			head = head[:i]
 		}
+		// the Services line deliberately lists service counts by class (user decision)
+		head = regexp.MustCompile(`(?m)^.*Services \(name\+port\+protocol\).*$`).ReplaceAllString(head, "")
 		if re := regexp.MustCompile(`(?i)\b(unreachable|unconfirmed|n/a|errored)=\d`); re.MatchString(head) {
 			t.Errorf("%s main view must not show count %q (errored only when >0):\n%s", name, re.FindString(head), head)
 		}
@@ -100,6 +102,8 @@ func TestHTMLMainViewHasNoUnreachableNAOrUnconfirmedCounts(t *testing.T) {
 	out := htm.String()
 	out = regexp.MustCompile(`(?is)<script[^>]*id=["']pqscout-report-data["'][^>]*>.*?</script>`).ReplaceAllString(out, "")
 	out = regexp.MustCompile(`(?is)<section[^>]*id="diagnostics-section".*?</section>`).ReplaceAllString(out, "")
+	// the Services line deliberately lists service counts by class (user decision)
+	out = regexp.MustCompile(`<div>Services \(name(?:\+|&#43;)port(?:\+|&#43;)protocol\)[^<]*</div>`).ReplaceAllString(out, "")
 	if re := regexp.MustCompile(`(?i)unreachable|unconfirmed|n/a\s*[:=(]`); re.MatchString(out) {
 		t.Fatalf("HTML main view mentions %q", re.FindString(out))
 	}

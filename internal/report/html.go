@@ -29,12 +29,12 @@ func WriteHTML(w io.Writer, report model.ScanReport) error {
 	if report.SchemaVersion == "" {
 		report.SchemaVersion = model.SchemaVersion
 	}
-	report.Summary = normalizeSummary(report.Summary)
+	report.Summary = summaryOf(report)
 	if report.Endpoints == nil {
 		report.Endpoints = []model.EndpointResult{}
 	}
 
-	rawJSON, err := json.Marshal(report)
+	rawJSON, err := json.Marshal(slimmed(report))
 	if err != nil {
 		return fmt.Errorf("marshal report JSON for HTML: %w", err)
 	}
@@ -953,7 +953,26 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
   const SVG_NS = "http://www.w3.org/2000/svg";
   const rawEl = document.getElementById("pqscout-report-data");
   const report = JSON.parse((rawEl && rawEl.textContent) || "{}");
-  const endpoints = Array.isArray(report.endpoints) ? report.endpoints : [];
+  // The embedded report stores repeated blocks once in report.tables; an endpoint holds
+  // the table index (a number) where the full object belongs. Expand shares the objects.
+  function expandEndpoints(rep) {
+    const T = rep.tables || {};
+    const eps = Array.isArray(rep.endpoints) ? rep.endpoints : [];
+    const pick = (obj, key, table) => {
+      if (obj && typeof obj[key] === "number") { obj[key] = (T[table] || [])[obj[key]]; }
+    };
+    for (const ep of eps) {
+      pick(ep, "grade", "grades");
+      pick(ep, "remediation", "rems");
+      if (ep.tls) {
+        pick(ep.tls, "cert_chain", "chains");
+        pick(ep.tls, "accepted_ciphers", "ciphers");
+        pick(ep.tls, "supported_groups", "groups");
+      }
+    }
+    return eps;
+  }
+  const endpoints = expandEndpoints(report);
   const summary = report.summary || {};
 
   const RISK_ORDER = ["critical", "high", "medium", "low", "unknown"];
@@ -1140,6 +1159,9 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
   const serverCounts = deriveCounts(summary.servers, r => r.server);
 
   const totalEndpoints = typeof summary.total === "number" && summary.total > 0 ? summary.total : rows.length;
+  // "Endpoints" in the user's vocabulary are DNS names; probe targets are the IP-level rows.
+  const endpointNames = typeof summary.names === "number" && summary.names > 0 ? summary.names : new Set(rows.map(r => (r.raw.target && (r.raw.target.sni || r.raw.target.host)) || "")).size;
+  const serviceCount = typeof summary.services === "number" ? summary.services : 0;
   const erroredCount = typeof summary.errored === "number" ? summary.errored : rows.filter(r => r.raw.endpoint_class === "errored").length;
   const partialCount = typeof summary.partial === "number" ? summary.partial : rows.filter(r => r.raw.endpoint_class === "partial").length;
   const reachableCount = typeof summary.reachable === "number" ? summary.reachable : rows.filter(r => r.raw.reachability === "reachable" || !r.raw.reachability).length;
@@ -1155,8 +1177,9 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
   const kpiDefs = [
     {
       label: "Total Endpoints",
-      value: String(totalEndpoints),
-      sub: "Reachable: " + reachableCount + " · Partial: " + partialCount + (erroredCount > 0 ? " · Errored: " + erroredCount : ""),
+      value: String(endpointNames),
+      sub: serviceCount + " services | " + totalEndpoints + " probe targets",
+      title: "Probe targets - Reachable: " + reachableCount + " · Partial: " + partialCount + (erroredCount > 0 ? " · Errored: " + erroredCount : ""),
       cls: "accent-indigo"
     },
     {
@@ -1188,7 +1211,7 @@ const htmlReportTemplateSource = `<!DOCTYPE html>
     const card = el("div", { class: "kpi-card" });
     card.appendChild(el("div", { class: "kpi-label" }, k.label));
     card.appendChild(el("div", { class: "kpi-value" + (k.cls ? " " + k.cls : "") }, k.value));
-    card.appendChild(el("div", { class: "kpi-sub", title: k.sub }, k.sub));
+    card.appendChild(el("div", { class: "kpi-sub", title: k.title || k.sub }, k.sub));
     kpiGrid.appendChild(card);
   }
 

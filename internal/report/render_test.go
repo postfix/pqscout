@@ -460,15 +460,15 @@ func TestFunnelShownFirstInAllFormats(t *testing.T) {
 		if name != "html" && strings.Index(s, "9822") > strings.Index(s, "Total=") {
 			t.Errorf("%s: funnel must precede the endpoint summary", name)
 		}
-		if !strings.Contains(s, "names with a reachable endpoint: 3") {
-			t.Errorf("%s missing names_reachable line", name)
+		if !strings.Contains(s, "Endpoints (DNS names): 1 | reachable: 3") {
+			t.Errorf("%s missing endpoints (DNS names) line with names_reachable", name)
 		}
 	}
 }
 
 func TestFunnelAbsentWithoutDiscovery(t *testing.T) {
 	for name, s := range renderAll(t, funnelReport(false)) {
-		if strings.Contains(s, "not resolving") || strings.Contains(s, `"discovery"`) || strings.Contains(s, "DNS names") {
+		if strings.Contains(s, "not resolving") || strings.Contains(s, `"discovery"`) || strings.Contains(s, "DNS names found") {
 			t.Errorf("%s shows a funnel without discovery", name)
 		}
 	}
