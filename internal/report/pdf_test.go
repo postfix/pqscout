@@ -38,7 +38,7 @@ func TestPDFEmptyReportIsValidWithCoverAndSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	all := strings.Join(d.texts, "\n")
-	for _, want := range []string{"PQC Perimeter Assessment Report", "Executive summary", "0 of 0 services PQC-ready", "Contents"} {
+	for _, want := range []string{"PQC Perimeter Assessment Report", "Summary", "0 of 0 services PQC-ready", "Contents"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("empty report PDF lacks %q", want)
 		}
@@ -97,7 +97,7 @@ func TestPDFSyntheticReportHasEverySectionOutlineAndLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	all := strings.Join(d.texts, "\n")
-	for _, want := range []string{"Executive summary", "Top findings", "Remediation plan", "Inventory", "Diagnostics",
+	for _, want := range []string{"Summary", "Top findings", "Remediation plan", "Inventory", "Diagnostics",
 		"Appendix A: failing and high-risk services", "Appendix B: methodology and definitions",
 		"result describes the edge, not the origin", "PQ group result", "Why services are not graded"} {
 		if !strings.Contains(all, want) {
@@ -105,7 +105,7 @@ func TestPDFSyntheticReportHasEverySectionOutlineAndLinks(t *testing.T) {
 		}
 	}
 	marks := strings.Join(d.bookmarks, "\n")
-	for _, want := range []string{"Contents", "Executive summary", "Remediation plan", "Platform 0", "Platform 44", "Appendix B"} {
+	for _, want := range []string{"Contents", "Summary", "Remediation plan", "Platform 0", "Platform 44", "Appendix B"} {
 		if !strings.Contains(marks, want) {
 			t.Errorf("outline lacks %q", want)
 		}
@@ -380,7 +380,7 @@ func TestPDFUsesServicesAsOneUnitForVerdictRiskAndDimensions(t *testing.T) {
 
 var pdfIntRe = regexp.MustCompile(`\b\d+\b`)
 
-// Every count on the cover and in the executive summary (except the discovery funnel's
+// Every count on the cover and in the summary (except the discovery funnel's
 // probe-target tile) is a count of names or services, so none exceeds the services total.
 func TestPDFCoverAndSummaryCountsNeverExceedServices(t *testing.T) {
 	rep := pdfSyntheticReport()

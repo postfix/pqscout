@@ -16,7 +16,7 @@ import (
 	"github.com/postfix/pqscout/internal/model"
 )
 
-// Executive PDF (--pdf-out): A4, pure Go (codeberg.org/go-pdf/fpdf), Go Regular and
+// PDF report (--pdf-out): A4, pure Go (codeberg.org/go-pdf/fpdf), Go Regular and
 // Bold embedded for Latin, Greek and Cyrillic text. The document is built twice so the
 // table of contents and the "Page X of Y" footer carry the real page numbers; the
 // output is deterministic (fixed dates, sorted catalog, no random id).
@@ -421,7 +421,7 @@ func pdfDuration(ms int64) string {
 // passes lay out identical contents pages.
 func (d *pdfDoc) tocPlan() []tocEntry {
 	plan := []tocEntry{
-		{"summary", "Executive summary", 0, true},
+		{"summary", "Summary", 0, true},
 		{"top", "Top findings", 0, true},
 		{"rem", "Remediation plan", 0, true},
 	}
@@ -528,7 +528,7 @@ func buildPDF(rep model.ScanReport) (*pdfDoc, error) {
 	return nil, fmt.Errorf("pdf layout did not converge")
 }
 
-// WritePDF writes the executive PDF report.
+// WritePDF writes the PDF report.
 func WritePDF(w io.Writer, rep model.ScanReport) error {
 	d, err := buildPDF(rep)
 	if err != nil {
@@ -691,7 +691,7 @@ func (d *pdfDoc) contents() {
 }
 
 func (d *pdfDoc) summaryPage() {
-	d.section("summary", "Executive summary")
+	d.section("summary", "Summary")
 	s := d.sum
 
 	// Discovery funnel.
