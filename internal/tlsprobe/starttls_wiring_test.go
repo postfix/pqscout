@@ -235,8 +235,8 @@ func TestSTARTTLSWiring_BannerCloseWaitsQuietGapOnFakeClock(t *testing.T) {
 	}
 }
 
-// Regression: the exact errors seen on epam.com must classify as closed_by_peer (n/a).
-func TestSTARTTLSWiring_EpamErrorsAreNotErrored(t *testing.T) {
+// Regression: connection reset and EOF during the STARTTLS stage must classify as closed_by_peer (n/a), not errored.
+func TestSTARTTLSWiring_ResetAndEOFAreNotErrored(t *testing.T) {
 	resetErr := &net.OpError{Op: "read", Net: "tcp", Source: &net.TCPAddr{}, Addr: &net.TCPAddr{}, Err: os.NewSyscallError("read", syscall.ECONNRESET)}
 	for _, tc := range []struct {
 		name  string
