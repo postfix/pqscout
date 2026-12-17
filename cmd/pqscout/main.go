@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"flag"
@@ -84,10 +85,14 @@ type cliOptions struct {
 	caBundle         string
 	ehloHost         string
 	format           string
+	formatSet        bool
+	fromJSON         string
 	jsonOut          string
 	mdOut            string
 	htmlOut          string
 	pdfOut           string
+	xlsxOut          string
+	cbomOut          string
 	concurrency      int
 	perHostDelay     time.Duration
 	timeout          time.Duration
@@ -111,6 +116,28 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err := validateOptions(opts); err != nil {
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 		return 3
+	}
+
+	if opts.fromJSON != "" {
+		if len(positional) > 0 || opts.targetsFile != "" || opts.nmapXMLFile != "" || opts.domains != "" {
+			_, _ = fmt.Fprintln(stderr, "error: --from-json cannot be combined with target arguments, --targets, --nmap-xml, or --domain")
+			return 3
+		}
+		scanReport, err := loadScanReportJSON(opts.fromJSON)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error loading JSON report %q: %v\n", opts.fromJSON, err)
+			return 3
+		}
+		if code := writeAllReportFiles(opts, scanReport, stderr); code != 0 {
+			return code
+		}
+		if opts.formatSet || !hasAnyFileOut(opts) {
+			if err := renderStdout(stdout, opts.format, scanReport); err != nil {
+				_, _ = fmt.Fprintf(stderr, "error rendering %s output: %v\n", opts.format, err)
+				return 3
+			}
+		}
+		return 0
 	}
 
 	domains := parseCommaList(opts.domains)
@@ -218,44 +245,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		scanReport.Metadata.Discovery = discoveryFunnel(discStats)
 	}
 
-	if opts.jsonOut != "" {
-		if err := writeReportFile(opts.jsonOut, func(w io.Writer) error {
-			return report.WriteJSON(w, scanReport)
-		}); err != nil {
-			_, _ = fmt.Fprintf(stderr, "error writing JSON report %q: %v\n", opts.jsonOut, err)
-			return 3
-		}
-	}
-	if opts.mdOut != "" {
-		if err := writeReportFile(opts.mdOut, func(w io.Writer) error {
-			return report.WriteMarkdown(w, scanReport)
-		}); err != nil {
-			_, _ = fmt.Fprintf(stderr, "error writing Markdown report %q: %v\n", opts.mdOut, err)
-			return 3
-		}
-	}
-	if opts.htmlOut != "" {
-		var err error
-		if report.IsHTMLSitePath(opts.htmlOut) {
-			err = report.WriteHTMLSite(opts.htmlOut, scanReport)
-		} else {
-			err = writeReportFile(opts.htmlOut, func(w io.Writer) error {
-				return report.WriteHTML(w, scanReport)
-			})
-		}
-		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "error writing HTML report %q: %v\n", opts.htmlOut, err)
-			return 3
-		}
-	}
-
-	if opts.pdfOut != "" {
-		if err := writeReportFile(opts.pdfOut, func(w io.Writer) error {
-			return report.WritePDF(w, scanReport)
-		}); err != nil {
-			_, _ = fmt.Fprintf(stderr, "error writing PDF report %q: %v\n", opts.pdfOut, err)
-			return 3
-		}
+	if code := writeAllReportFiles(opts, scanReport, stderr); code != 0 {
+		return code
 	}
 
 	if err := renderStdout(stdout, opts.format, scanReport); err != nil {
@@ -384,9 +375,87 @@ func renderStdout(w io.Writer, format string, scanReport model.ScanReport) error
 		return report.WriteJSON(w, scanReport)
 	case "html":
 		return report.WriteHTML(w, scanReport)
+	case "cbom":
+		return report.WriteCBOM(w, scanReport)
 	default:
 		return fmt.Errorf("unsupported format %q", format)
 	}
+}
+
+func hasAnyFileOut(opts cliOptions) bool {
+	return opts.jsonOut != "" || opts.mdOut != "" || opts.htmlOut != "" || opts.pdfOut != "" || opts.xlsxOut != "" || opts.cbomOut != ""
+}
+
+func loadScanReportJSON(path string) (model.ScanReport, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return model.ScanReport{}, err
+	}
+	defer f.Close()
+	var rep model.ScanReport
+	dec := json.NewDecoder(bufio.NewReader(f))
+	if err := dec.Decode(&rep); err != nil {
+		return model.ScanReport{}, err
+	}
+	return rep, nil
+}
+
+func writeAllReportFiles(opts cliOptions, scanReport model.ScanReport, stderr io.Writer) int {
+	if opts.jsonOut != "" {
+		if err := writeReportFile(opts.jsonOut, func(w io.Writer) error {
+			return report.WriteJSON(w, scanReport)
+		}); err != nil {
+			_, _ = fmt.Fprintf(stderr, "error writing JSON report %q: %v\n", opts.jsonOut, err)
+			return 3
+		}
+	}
+	if opts.mdOut != "" {
+		if err := writeReportFile(opts.mdOut, func(w io.Writer) error {
+			return report.WriteMarkdown(w, scanReport)
+		}); err != nil {
+			_, _ = fmt.Fprintf(stderr, "error writing Markdown report %q: %v\n", opts.mdOut, err)
+			return 3
+		}
+	}
+	if opts.htmlOut != "" {
+		var err error
+		if report.IsHTMLSitePath(opts.htmlOut) {
+			err = report.WriteHTMLSite(opts.htmlOut, scanReport)
+		} else {
+			err = writeReportFile(opts.htmlOut, func(w io.Writer) error {
+				return report.WriteHTML(w, scanReport)
+			})
+		}
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error writing HTML report %q: %v\n", opts.htmlOut, err)
+			return 3
+		}
+	}
+	if opts.pdfOut != "" {
+		if err := writeReportFile(opts.pdfOut, func(w io.Writer) error {
+			return report.WritePDF(w, scanReport)
+		}); err != nil {
+			_, _ = fmt.Fprintf(stderr, "error writing PDF report %q: %v\n", opts.pdfOut, err)
+			return 3
+		}
+	}
+	if opts.xlsxOut != "" {
+		if err := writeReportFile(opts.xlsxOut, func(w io.Writer) error {
+			return report.WriteXLSX(w, scanReport)
+		}); err != nil {
+			_, _ = fmt.Fprintf(stderr, "error writing Excel report %q: %v\n", opts.xlsxOut, err)
+			return 3
+		}
+	}
+	if opts.cbomOut != "" {
+		if err := writeReportFile(opts.cbomOut, func(w io.Writer) error {
+			return report.WriteCBOM(w, scanReport)
+		}); err != nil {
+			_, _ = fmt.Fprintf(stderr, "error writing CBOM report %q: %v\n", opts.cbomOut, err)
+			return 3
+		}
+	}
+	return 0
 }
 
 // countClass adds ep to the class counters. total = graded + errored + n/a + partial +
@@ -523,10 +592,13 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, []string, int, boo
 	fs.StringVar(&opts.policyFile, "policy-file", "", "Path to custom YAML/JSON policy override file")
 	fs.StringVar(&opts.caBundle, "ca-bundle", "", "Path to PEM CA bundle replacing system roots")
 	fs.StringVar(&opts.ehloHost, "ehlo-host", "pqscout.local", "FQDN sent in SMTP EHLO")
-	fs.StringVar(&opts.format, "format", "table", "Stdout output format (table, markdown, json, html)")
+	fs.StringVar(&opts.format, "format", "table", "Stdout output format (table, markdown, json, html, cbom)")
+	fs.StringVar(&opts.fromJSON, "from-json", "", "Load an existing pqscout JSON report and render outputs offline without scanning")
 	fs.StringVar(&opts.jsonOut, "json-out", "", "Optional file path for JSON report")
 	fs.StringVar(&opts.mdOut, "md-out", "", "Optional file path for Markdown report")
 	fs.StringVar(&opts.pdfOut, "pdf-out", "", "Optional file path for the PDF report (pure Go, no external tools)")
+	fs.StringVar(&opts.xlsxOut, "xlsx-out", "", "Optional file path for the Excel (.xlsx) CBOM workbook (pure Go)")
+	fs.StringVar(&opts.cbomOut, "cbom-out", "", "Optional file path for the CycloneDX 1.6 CBOM JSON report")
 	fs.StringVar(&opts.htmlOut, "html-out", "", "Optional HTML report: a .html file path writes one self-contained page; a directory (existing, ending in /, or without a .html suffix) writes a multi-page static site")
 	fs.IntVar(&opts.concurrency, "concurrency", 16, "Max concurrent target lanes")
 	fs.DurationVar(&opts.perHostDelay, "per-host-delay", 25*time.Millisecond, "Minimum delay between probes to the same IP")
@@ -556,14 +628,19 @@ func parseFlags(args []string, stderr io.Writer) (cliOptions, []string, int, boo
 		positional = append(positional, rest[0])
 		remaining = rest[1:]
 	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "format" {
+			opts.formatSet = true
+		}
+	})
 	return opts, positional, 0, false
 }
 
 func validateOptions(opts cliOptions) error {
 	switch opts.format {
-	case "table", "markdown", "json", "html":
+	case "table", "markdown", "json", "html", "cbom":
 	default:
-		return fmt.Errorf("invalid --format %q: must be table, markdown, json, or html", opts.format)
+		return fmt.Errorf("invalid --format %q: must be table, markdown, json, html, or cbom", opts.format)
 	}
 	switch opts.portScanner {
 	case "builtin", "naabu":

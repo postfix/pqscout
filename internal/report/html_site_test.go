@@ -452,3 +452,21 @@ func TestREADMEDocumentsBothHTMLModes(t *testing.T) {
 		}
 	}
 }
+
+func TestSite_EndpointsPageIncludesRiskSummary(t *testing.T) {
+	files := builtSite(t)
+	ep1 := files["endpoints-001.html"]
+	if !strings.Contains(ep1, "<th>Risk summary</th>") {
+		t.Errorf("endpoints-001.html lacks %q", "<th>Risk summary</th>")
+	}
+	foundGradedSummary := false
+	for _, p := range pagesOf(files, "endpoints") {
+		if strings.Contains(files[p], `<td class="summary-cell">risk summary `) {
+			foundGradedSummary = true
+			break
+		}
+	}
+	if !foundGradedSummary {
+		t.Errorf("no endpoints-*.html page contains graded risk summary cells")
+	}
+}

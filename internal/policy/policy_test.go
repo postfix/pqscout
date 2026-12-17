@@ -1321,3 +1321,39 @@ func TestNISTHVAAcceleratedCutoffs(t *testing.T) {
 		t.Fatalf("nist-hva hygiene with TLS 1.2+1.3 = %q, want pass", got)
 	}
 }
+
+func TestEvaluatePrioritizesFailReasonOverWarnInRiskSummary(t *testing.T) {
+	pol, err := Load("nist", "")
+	if err != nil {
+		t.Fatalf("Load(nist): %v", err)
+	}
+	now := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	ep := model.EndpointResult{
+		Target: model.Target{Host: "example.com", Port: 443, Protocol: model.ProtocolTLS, SNI: "example.com"},
+		TLS: &model.TLSResult{
+			NegotiatedVersion:    "TLS 1.3",
+			NegotiatedGroup:      "X25519MLKEM768",
+			PQCKEXPreferred:      boolPtr(true),
+			AcceptedVersions:     []string{"TLS 1.3", "TLS 1.2"},
+			PQCGroupScanComplete: true,
+			CipherScanComplete:   true,
+			SupportedGroups:      []model.NamedGroupInfo{{Name: "X25519MLKEM768", TLSVersion: "TLS 1.3", IsPQC: true, IsHybrid: true}},
+			CertChain: []model.CertInfo{
+				{Position: 0, PublicKeyAlgorithm: "RSA", PublicKeyBits: 2048, SignatureAlgorithm: "SHA256-RSA", NotAfter: time.Date(2027, 6, 1, 0, 0, 0, 0, time.UTC)},
+				{Position: 1, IsCA: true, SelfSigned: false, PublicKeyAlgorithm: "RSA", PublicKeyBits: 2048, SignatureAlgorithm: "SHA256-RSA", NotAfter: time.Date(2035, 9, 23, 0, 0, 0, 0, time.UTC)},
+				{Position: 2, IsCA: true, SelfSigned: false, PublicKeyAlgorithm: "RSA", PublicKeyBits: 4096, SignatureAlgorithm: "SHA256-RSA", NotAfter: time.Date(2038, 1, 18, 0, 0, 0, 0, time.UTC)},
+			},
+			ChainTrust: &model.ChainTrustInfo{Trusted: true, HostnameMatched: boolPtr(true)},
+		},
+	}
+	got := Evaluate(ep, pol, now)
+	if got.AuthLifetime.Status != model.GradeFail {
+		t.Fatalf("AuthLifetime.Status = %q, want fail", got.AuthLifetime.Status)
+	}
+	if len(got.AuthLifetime.Reasons) < 2 || !strings.Contains(got.AuthLifetime.Reasons[0], "fail cutoff") {
+		t.Fatalf("AuthLifetime.Reasons[0] = %v, want fail cutoff reason first", got.AuthLifetime.Reasons)
+	}
+	if !strings.Contains(got.Risk.Summary, "cert[2] expires 2038-01-18 after policy fail cutoff 2035-12-31") {
+		t.Errorf("Risk.Summary = %q, want fail cutoff defect cited", got.Risk.Summary)
+	}
+}

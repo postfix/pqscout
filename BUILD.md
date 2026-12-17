@@ -1,6 +1,6 @@
 # Building & Releasing `pqscout`
 
-`pqscout` is a pure-Go (`CGO_ENABLED=0`), single-binary CLI with a single external dependency (`go.yaml.in/yaml/v3`).
+`pqscout` is a pure-Go (`CGO_ENABLED=0`), single-binary CLI with minimal Go-only dependencies (`go.yaml.in/yaml/v3`, `codeberg.org/go-pdf/fpdf`, `golang.org/x/image`); Excel `.xlsx` and CycloneDX 1.6 CBOM writers use the Go standard library only.
 
 ## Prerequisites
 
@@ -24,7 +24,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=v0.3.1" -o bin/
 
 ## Local Verification & Tests
 
-Run static analysis and the full offline race-detected test suite (in-process loopback TLS, QUIC, DTLS, OpenVPN, STARTTLS, SSH, UDP IKEv2/IKEv1, mock UDP DNS, and HTML/Markdown/JSON renderer tests):
+Run static analysis and the full offline race-detected test suite (in-process loopback TLS, QUIC, DTLS, OpenVPN, STARTTLS, SSH, UDP IKEv2/IKEv1, mock UDP DNS, and HTML/PDF/XLSX/CBOM/Markdown/JSON renderer tests):
 
 ```bash
 go vet ./...

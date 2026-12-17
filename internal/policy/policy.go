@@ -759,8 +759,9 @@ func evaluateSSHKEX(sshRes *model.SSHResult, pol KEXPolicy) model.DimensionGrade
 }
 
 type gradeAccumulator struct {
-	status  model.GradeStatus
-	reasons []string
+	status      model.GradeStatus
+	reasons     []string
+	reasonRanks []int
 }
 
 func newGradeAccumulator() *gradeAccumulator {
@@ -768,22 +769,40 @@ func newGradeAccumulator() *gradeAccumulator {
 }
 
 func (g *gradeAccumulator) add(status model.GradeStatus, reason string) {
-	if statusRank(status) > statusRank(g.status) {
+	rank := statusRank(status)
+	if rank > statusRank(g.status) {
 		g.status = status
 	}
 	if reason != "" {
-		for _, existing := range g.reasons {
+		for i, existing := range g.reasons {
 			if existing == reason {
+				if rank > g.reasonRanks[i] {
+					g.reasonRanks[i] = rank
+				}
 				return
 			}
 		}
 		g.reasons = append(g.reasons, reason)
+		g.reasonRanks = append(g.reasonRanks, rank)
 	}
 }
 
 func (g *gradeAccumulator) finish(passReason string) model.DimensionGrade {
 	if g.status == model.GradePass && len(g.reasons) == 0 && passReason != "" {
 		g.reasons = []string{passReason}
+	} else if len(g.reasons) > 1 {
+		// Emit higher-severity reasons first (fail > unknown > warn > pass),
+		// preserving insertion order within the same severity, so Reasons[0]
+		// always reflects the decisive defect for Risk.Summary.
+		ordered := make([]string, 0, len(g.reasons))
+		for _, wantRank := range []int{4, 3, 2, 1, 0} {
+			for i, r := range g.reasons {
+				if g.reasonRanks[i] == wantRank {
+					ordered = append(ordered, r)
+				}
+			}
+		}
+		g.reasons = ordered
 	}
 	return model.DimensionGrade{
 		Status:  g.status,

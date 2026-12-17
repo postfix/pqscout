@@ -537,6 +537,66 @@ func TestPDFOutWritesPDFAlongsideOtherOutputs(t *testing.T) {
 	}
 }
 
+func TestFromJSONRendersXLSXAndCBOMOffline(t *testing.T) {
+	dir := t.TempDir()
+	srcJSON := filepath.Join(dir, "scan.json")
+	rep := model.ScanReport{
+		SchemaVersion: model.SchemaVersion,
+		Metadata:      model.ScanMetadata{ToolVersion: "test", PolicyName: "nist", PolicyBase: "nist", ScannedAt: time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)},
+		Endpoints: []model.EndpointResult{
+			{
+				Target:        model.Target{Host: "198.51.100.1", Port: 443, Protocol: model.ProtocolTLS, SNI: "offline.example.test"},
+				ResolvedIP:    "198.51.100.1",
+				EndpointClass: model.ClassGraded,
+				TLS:           &model.TLSResult{NegotiatedVersion: "TLS 1.3", NegotiatedGroup: "X25519MLKEM768", AcceptedVersions: []string{"TLS 1.3"}},
+				Grade: model.GradeVerdict{
+					Overall: model.GradePass,
+					KEXHNDL: model.DimensionGrade{Status: model.GradePass},
+					Risk:    model.RiskAssessment{Score: 5, Level: model.RiskLow, Summary: "Supports X25519MLKEM768."},
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcJSON, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	xlsxPath := filepath.Join(dir, "out.xlsx")
+	cbomPath := filepath.Join(dir, "out.cbom.json")
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{
+		"--from-json", srcJSON,
+		"--xlsx-out", xlsxPath,
+		"--cbom-out", cbomPath,
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("--from-json exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Errorf("expected silent stdout when --from-json writes file outputs without --format, got %d bytes", stdout.Len())
+	}
+	xb, err := os.ReadFile(xlsxPath)
+	if err != nil || !bytes.HasPrefix(xb, []byte("PK\x03\x04")) {
+		t.Fatalf("xlsx output invalid: err=%v prefix=%q", err, xb[:min(4, len(xb))])
+	}
+	cb, err := os.ReadFile(cbomPath)
+	if err != nil || !bytes.Contains(cb, []byte(`"specVersion": "1.6"`)) {
+		t.Fatalf("cbom output invalid: err=%v", err)
+	}
+
+	// Combining --from-json with targets must fail with exit 3.
+	stdout.Reset()
+	stderr.Reset()
+	code = run(context.Background(), []string{"--from-json", srcJSON, "tls://example.com:443"}, &stdout, &stderr)
+	if code != 3 {
+		t.Fatalf("--from-json with target exit = %d, want 3", code)
+	}
+}
+
 func TestE2EPolicyFailuresAndFailOnWarn(t *testing.T) {
 	now := time.Now().UTC()
 	validPKI := generateTestPKI(t, "pqc.example.test", now.Add(-time.Hour), now.Add(365*24*time.Hour))

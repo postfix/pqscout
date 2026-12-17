@@ -393,9 +393,9 @@ func (c *siteCtx) endpointsRows(names []*siteName) []string {
 			pl = append(pl, p)
 		}
 		sort.Strings(pl)
-		fmt.Fprintf(&b, "<tr class=\"data-row\" id=\"n%d\" data-class=\"%s\" data-risk=\"%s\"><td class=\"mono\">%s</td><td>%d</td><td class=\"site-links\">%s</td><td>%s</td><td>%s</td><td>%s</td></tr>\n",
+		fmt.Fprintf(&b, "<tr class=\"data-row\" id=\"n%d\" data-class=\"%s\" data-risk=\"%s\"><td class=\"mono\">%s</td><td>%d</td><td class=\"site-links\">%s</td><td>%s</td><td>%s</td><td class=\"summary-cell\">%s</td><td>%s</td></tr>\n",
 			n.idx, esc(string(n.class)), esc(riskClass(n.rep.rep)), esc(n.name), len(n.services), strings.Join(links, " "), classTag(n.class),
-			riskBadgeHTML(n.rep.rep), esc(orDash(strings.Join(pl, ", "))))
+			riskBadgeHTML(n.rep.rep), esc(formatRiskSummary(n.rep.rep)), esc(orDash(strings.Join(pl, ", "))))
 		rows[i] = b.String()
 	}
 	return rows
@@ -426,7 +426,7 @@ func WriteHTMLSite(dir string, report model.ScanReport) error {
 		}
 	}
 	c.paged("services", "Services (name:port/protocol)", "services", "", "<thead><tr><th>Service</th><th>Class</th><th>IPs</th><th>Grade</th><th>Risk</th><th>Risk summary</th><th>PQ group result</th><th>CA</th><th>Provider</th></tr></thead>", flatten(svcPages), siteServicesPerPage)
-	c.paged("endpoints", "Endpoints (DNS names)", "endpoints", "", "<thead><tr><th>Endpoint (DNS name)</th><th>Services</th><th>Service links (port/protocol)</th><th>Worst class</th><th>Worst risk</th><th>Providers</th></tr></thead>", c.endpointsRows(names), siteEndpointsPerPage)
+	c.paged("endpoints", "Endpoints (DNS names)", "endpoints", "", "<thead><tr><th>Endpoint (DNS name)</th><th>Services</th><th>Service links (port/protocol)</th><th>Worst class</th><th>Worst risk</th><th>Risk summary</th><th>Providers</th></tr></thead>", c.endpointsRows(names), siteEndpointsPerPage)
 	c.diagnosticsPages(services)
 	c.remediationPage(groups)
 	c.files["index.html"] = c.page("Overview", "index", c.indexBody(services, groups))

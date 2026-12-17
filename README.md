@@ -21,7 +21,7 @@
   - **IPsec VPN Gateways** (`ike://` UDP/500 & `ike-natt://` UDP/4500): Unauthenticated IKEv2 `IKE_SA_INIT` probing (with transparent RFC 7296 `COOKIE` and `INVALID_KE_PAYLOAD` retries), RFC 9370 `ADDKE1` / pure **ML-KEM-1024 / 768 / 512** detection, RFC 8784 `USE_PPK` detection, classical cipher/DH/PRF/integrity checks, and legacy **IKEv1** detection.
 - **Per-Platform Remediation Action Plans & Vendor Escalation**: Automatically generates prioritized (`P0-Critical` → `P3-Low`), step-by-step remediation instructions tailored to each platform (**Cloudflare**, **AWS CloudFront/ALB/API GW**, **GCP Cloud LB / GKE Gateway**, **Azure**, **Fastly/Akamai**, **Nginx**, **Apache**, **Tomcat/Jetty**, **Envoy**, **HAProxy**, **Caddy**, **IIS**, **OpenSSH**, **SMTP/IMAP/POP3/LDAP/FTP**, **IPsec IKEv2**, **OpenVPN**, **DTLS**), explicit **Contact Vendor** escalation advice for third-party SaaS endpoints (`GitHub`, `Salesforce`, `Zendesk`, `Okta`, `Google Workspace`, `Microsoft 365`, etc.), and **CA PQC readiness notes** per Certificate Authority.
 - **CA Issuer, Cloud/CDN/Gateway & Server Attribution**: Automatically extracts normalized Certificate Authority names (`DigiCert`, `Let's Encrypt`, `Google Trust Services`, `Sectigo`, `Amazon Trust Services`, internal CAs) so teams can verify CA PQC-issuance readiness; attributes IPs/CNAMEs/headers to **Cloudflare (CDN/WAF & Zero Trust Access/Tunnel/Gateway)**, **AWS (CloudFront / ALB / API Gateway / EC2)**, **GCP (Cloud LB / GKE Gateway / Cloud Run / GFE)**, **Azure**, **Fastly**, and **Akamai**; and identifies web/SSH server banners (`nginx`, `Apache`, `envoy`, `cloudflare`, `OpenSSH`, etc.).
-- **PDF, HTML, Markdown, Table & JSON Reports**: a single-file **PDF report** (`--pdf-out`, pure Go, no external tool) with cover, clickable contents, bookmarks, charts and page numbers; a self-contained single-page **HTML executive dashboard** (`--html-out` / `--format html`) with offline SVG charts (Risk donut, PQC compliance bars, CA Issuers, Cloud/CDN Providers, Servers), grouped **Remediation Action Plan** cards, and an interactive searchable, filterable, sortable grid with CSV export; concise `table`/`markdown` views; and complete `json` output (`schema_version: "1.1"`).
+- **PDF, Excel CBOM (`.xlsx`), CycloneDX 1.6 CBOM, HTML, Markdown, Table & JSON Reports**: a single-file **PDF report** (`--pdf-out`, pure Go, no external tool) with cover, clickable contents, bookmarks, charts, reason-grouped Appendix A, and page numbers; a **multi-sheet Excel CBOM workbook** (`--xlsx-out`, pure Go stdlib, zero extra dependencies) with `Summary`, `Services`, `Certificates`, `Algorithms`, and `Remediation` sheets; a **CycloneDX 1.6 CBOM JSON** (`--cbom-out` / `--format cbom`) for SBOM/CBOM platforms; a self-contained single-page **HTML executive dashboard** (`--html-out` / `--format html`) or multi-page static HTML site (`--html-out DIR`); concise `table`/`markdown` views; complete `json` output (`schema_version: "1.1"`); and offline re-rendering from saved JSON (`--from-json`).
 - **Native Domain Perimeter Discovery (`--domain`)**: Built-in pure-Go perimeter pipeline (uses `subfinder`/`dnsx` when installed with built-in CT + direct UDP DNS fallbacks, followed by a rate-limited TCP connect port scanner strictly on PQC ports — no `nmap -sV` network flooding and zero Python dependency).
 - **Safe at perimeter scale (thousands of hosts)**: Deduplicated DNS pre-resolution with direct UDP resolver bypass (never hangs `systemd-resolved`), IP-lane fairness (`<= 1` active target per IP), per-IP pacing, per-target probe budgets, and 3-strike dial circuit breakers.
 - **Zero external runtime dependencies**: Static `CGO_ENABLED=0` single binary — no Python, `openssl`, `nmap`, `sslyze`, or `ike-scan` required.
@@ -68,9 +68,17 @@ For building from source, running the test suite, cross-compiling, or cutting a 
 # Scan a single HTTPS endpoint (concise Risk Score + summary on stdout)
 pqscout example.com
 
-# Full enterprise domain perimeter assessment (subdomains -> DNS -> rate-limited PQC portscan -> scan -> executive HTML/JSON/MD)
+# Full enterprise domain perimeter assessment (subdomains -> DNS -> rate-limited PQC portscan -> scan -> HTML/PDF/Excel CBOM/CycloneDX CBOM/JSON/MD)
 pqscout --domain example.com --policy nist --concurrency 128 --timeout 3s --per-host-delay 10ms \
-  --html-out report.html --json-out report.json --md-out report.md
+  --html-out report.html --pdf-out report.pdf --xlsx-out report.xlsx --cbom-out report.cbom.json \
+  --json-out report.json --md-out report.md
+
+# Live multi-protocol scan outputting Excel CBOM + CycloneDX 1.6 CBOM + PDF
+pqscout https://cloudflare.com quic://cloudflare.com ssh://github.com \
+  --xlsx-out live-cbom.xlsx --cbom-out live.cbom.json --pdf-out live.pdf --json-out live.json
+
+# Convert an existing scan JSON offline into Excel CBOM, CycloneDX 1.6 CBOM, PDF, or HTML (no network scan)
+pqscout --from-json report.json --xlsx-out report.xlsx --cbom-out report.cbom.json --pdf-out report.pdf
 
 # Scan mixed TLS, QUIC/HTTP3, DTLS, OpenVPN, IPsec, SSH, and SMTP STARTTLS endpoints
 pqscout https://example.com quic://example.com dtls://vpn.example.com openvpn://vpn.example.com ike://vpn.example.com ssh://bastion.example.com --json-out report.json
@@ -101,7 +109,7 @@ Writes one self-contained A4 PDF for readers who will not open the HTML: it is b
 
 Unit: the whole PDF counts **services** (name + port + protocol) for the verdict, the risk distribution, the compliance dimensions, the remediation group sizes and the inventory, so every figure fits under the services total. A service is rated by its worst IP address (worst risk, and worst status per dimension: fail > warn > unknown > pass); only graded services are counted, and the page says "N graded services of M services". Per-IP counts are not shown in any output. The HTML, site, Markdown and table outputs use the same service-level figures as the PDF, so they reconcile exactly.
 
-Contents, in order: cover (scope, policy, tool version, scan date, duration, "N of M services PQC-ready"); clickable table of contents (every page has "Page X of Y" and a "Contents" link, and the PDF outline mirrors the contents including every remediation group); summary (discovery funnel with the endpoint / service definitions, KPI tiles, risk distribution and the three compliance dimensions, all per graded service, service classes with their plain meaning); top critical and high findings; the remediation plan, grouped as in the HTML report; inventory (CA issuers, cloud / CDN providers, servers, TLS key-exchange groups as bar charts, counted in services); diagnostics (why services are not graded, the CDN "edge, not origin" note, all `pq_intolerant` services with the IP addresses that failed, non-graded services); Appendix A (failing and high-risk services, header repeated on every page); Appendix B (methodology and definitions).
+Contents, in order: cover (scope, policy, tool version, scan date, duration, "N of M services PQC-ready"); clickable table of contents (every page has "Page X of Y" and a "Contents" link, and the PDF outline mirrors the contents including every remediation group); summary (discovery funnel with the endpoint / service definitions, KPI tiles, risk distribution and the three compliance dimensions, all per graded service, service classes with their plain meaning); top critical and high findings; the remediation plan, grouped as in the HTML report; inventory (CA issuers, cloud / CDN providers, servers, TLS key-exchange groups as bar charts, counted in services); diagnostics (why services are not graded, the CDN "edge, not origin" note, all `pq_intolerant` services with the IP addresses that failed, non-graded services); Appendix A (failing and high-risk services grouped by 1–2 sentence risk reason, worst risk first, header repeated on every page); Appendix B (methodology and definitions).
 
 The PDF stays readable for large scans (a scan of 5,000 services gives about 45 pages): lists are capped and each cap prints an "N more ... see the JSON report" line. Caps: top findings 40, remediation steps 8 per group, reason groups 40, `pq_intolerant` services 1000, non-graded services 300, Appendix A 1500, inventory charts 8 entries each, the contents and the PDF outline list every remediation group (the contents flows onto a second page). Text outside Latin, Greek and Cyrillic (the embedded Go fonts) is printed as `?`.
 
@@ -113,13 +121,39 @@ Navigation: every contents row is one full-width link, every page footer links b
 | File | Content |
 | --- | --- |
 | `index.html` | funnel (DNS names, endpoints = names with an open service, services), KPI cards, risk and compliance charts, CA / provider / server top lists, service-class summary with the grouped reason table, and the top 30 remediation groups |
-| `endpoints-NNN.html` | one row per DNS name (200 per page): services, worst class and risk, providers, links to its services |
+| `endpoints-NNN.html` | one row per DNS name (200 per page): services, worst class, worst risk, risk summary, providers, links to its services |
 | `services-NNN.html` | one row per service name+port+protocol (500 per page): class, number of IPs, grade, risk, PQ group result, CA, provider; an expandable `<details>` lists the IP addresses (IP, class, diagnostic, retries), the leaf certificate (subject, issuer, expiry, chain length) and the remediation reference |
 | `diagnostics-NNN.html` | non-graded services only (200 per page); page 1 holds the counts grouped by class and reason; each row expands to its probes (stage, group, status, reason, evidence, retries) |
 | `remediation.html` | the full remediation plan |
 | `style.css` | shared stylesheet (same theme as the single page) |
 
 Every page carries the tab bar Overview, Endpoints, Services, Diagnostics, Remediation with the current tab highlighted, a "Back to overview" link and, on paged lists, Prev / Next and a page index. Lists are sorted worst first (errored and critical, then high, partial, n/a, unconfirmed, unreachable, then medium and low), then by name. A page is closed early at about 2 MB, so no page grows past a few MB. The site uses relative links and no JavaScript: open `index.html` from disk, or use `--pdf-out` for a single file you can send on.
+
+### Excel CBOM Workbook (`--xlsx-out FILE.xlsx`)
+Writes a native, pure-Go OOXML Excel workbook (`.xlsx`, zero external dependencies, deterministic bytes, formula-injection safe) designed for large perimeter audits, spreadsheet filtering, and pivot tables. Every data sheet includes a frozen header row, auto-filter, numeric columns, and risk/grade color coding:
+
+| Sheet | Granularity | Content |
+| --- | --- | --- |
+| `Summary` | Aggregate | Scan metadata, discovery funnel, graded-service risk distribution, compliance dimensions, service classes, and top CAs / providers / servers |
+| `Services` | 1 row per service (`name:port/protocol`, worst IP) | 38 columns: IPs, provider, server/banner, overall & split grades, risk level & score, PQC readiness, negotiated & accepted protocols/KEX/ciphers, leaf cert summary, 1–2 sentence risk summary, auth/hygiene reasons, remediation priority/platform/summary, and diagnostics |
+| `Certificates` | 1 row per X.509 cert or SSH host key | Full chain inventory (`X.509 Leaf`, `X.509 Intermediate CA`, `X.509 Cross-Signed Root`, `X.509 Root CA`, `SSH Host Key`) with subject, issuer, key algorithm/bits/curve, signature algorithm/OID, validity dates, remaining days, trust flags, and SHA-256 fingerprint |
+| `Algorithms` | 1 row per unique algorithm / protocol | Aggregated CBOM summary (TLS/QUIC/SSH/IKE KEX, ciphers, MACs, protocols, X.509 keys & signatures) with PQC status, NIST level, service counts, and sample services |
+| `Remediation` | 1 row per remediation group | Prioritized action plan with platform, ownership, service count, numbered steps, vendor contact notes, CA PQC notes, and sample services |
+
+### CycloneDX 1.6 CBOM (`--cbom-out FILE.json` / `--format cbom`)
+Emits a deterministic **CycloneDX 1.6 Cryptography Bill of Materials (CBOM)** JSON document (`$schema: "http://cyclonedx.org/schema/bom-1.6.schema.json"`, `bomFormat: "CycloneDX"`, `specVersion: "1.6"`):
+
+- **`components`**: Deduplicated `type: "cryptographic-asset"` entries for every observed `algorithm` (TLS/QUIC/SSH/IKE KEX, cipher suites, MACs, signature & public-key algorithms with `primitive`, `mode`, `parameterSetIdentifier`, and `nistQuantumSecurityLevel`), `protocol` (`TLS 1.3`, `TLS 1.2`, `QUIC v1`, `SSH-2.0`, `IKEv2`, etc.), `certificate` (X.509 certificates deduplicated by SHA-256 fingerprint with `signatureAlgorithmRef` and `subjectPublicKeyRef`), and `related-crypto-material` (SSH host keys).
+- **`services`**: One CycloneDX `service` per scanned `name:port/protocol` with `endpoints`, `provider`, and `pqscout:*` properties (`class`, `overall_grade`, `risk_level`, `risk_score`, `risk_summary`, `pqc_ready`, `ip_addresses`).
+- **`dependencies`**: Links every `service` `bom-ref` to the exact `dependsOn` cryptographic asset `bom-ref`s it uses.
+
+```bash
+# Stream CycloneDX 1.6 CBOM to stdout and inspect PQC KEM components with jq
+pqscout https://cloudflare.com --format cbom | jq '.components[] | select(.cryptoProperties.algorithmProperties.primitive == "kem") | {name, nistLevel: .cryptoProperties.algorithmProperties.nistQuantumSecurityLevel}'
+
+# Convert an existing scan JSON offline into Excel CBOM + CycloneDX 1.6 CBOM
+pqscout --from-json report.json --xlsx-out report.xlsx --cbom-out report.cbom.json
+```
 
 ### Example Terminal Output
 ```text
@@ -327,15 +361,18 @@ classical_hygiene:
 | `--dns-servers` | `""` | Comma-separated DNS servers (e.g. `1.1.1.1:53,8.8.8.8:53`) to bypass `systemd-resolved`. |
 | `--targets` | `""` | Path to newline-delimited target file (`1 MiB` max). |
 | `--nmap-xml` | `""` | Path to `nmap -oX` XML file (`64 MiB` max). |
-| `--policy` | `nist` | Built-in policy profile: `nist`, `cnsa2`, or `bsi-anssi`. |
+| `--policy` | `nist` | Built-in policy profile: `nist`, `nist-hva`, `cnsa2`, or `bsi-anssi`. |
 | `--policy-file` | `""` | Custom YAML or JSON policy override file (`1 MiB` max). |
 | `--ca-bundle` | `""` | PEM CA bundle replacing system roots for X.509 trust verification (`1 MiB` max). |
 | `--ehlo-host` | `pqscout.local` | FQDN sent in SMTP `EHLO` during STARTTLS upgrades. |
-| `--format` | `table` | Stdout format: `table`, `markdown`, `json`, or `html`. |
+| `--from-json` | `""` | Load an existing `pqscout` JSON report and render outputs (`--xlsx-out`, `--cbom-out`, `--pdf-out`, `--html-out`, `--md-out`, `--json-out`, or `--format`) offline without scanning. |
+| `--format` | `table` | Stdout format: `table`, `markdown`, `json`, `html`, or `cbom`. |
 | `--json-out` | `""` | Write canonical JSON (`schema_version: "1.1"`) report with full details to file. |
 | `--md-out` | `""` | Write Markdown summary report to file. |
 | `--html-out` | `""` | HTML report: a path ending in `.html` writes one self-contained executive page; a directory (existing, ending in `/`, or without a `.html` suffix) writes the multi-page static site (see "Multi-page HTML site"). |
-| `--pdf-out` | `""` | Write the PDF report (A4, about 45 pages for a large scan; see "PDF report"). Pure Go, no external tool. |
+| `--pdf-out` | `""` | Write the PDF report (A4, with Appendix A grouped by reason; see "PDF report"). Pure Go, no external tool. |
+| `--xlsx-out` | `""` | Write the multi-sheet Excel (`.xlsx`) CBOM workbook (`Summary`, `Services`, `Certificates`, `Algorithms`, `Remediation`). Pure Go stdlib, no external tool. |
+| `--cbom-out` | `""` | Write a CycloneDX 1.6 CBOM JSON report (`components`, `services`, `dependencies`). |
 | `--no-cloud-detect` | `false` | Disable Cloud/CDN/Gateway IP, CNAME, PTR, and HTTP header attribution. |
 | `--no-http-probe` | `false` | Disable the single non-redirecting `HEAD /` TLS probe used for gateway & web server header detection. |
 | `--concurrency` | `16` | Maximum concurrent worker goroutines (`> 0`; at most 1 active target per IP lane). |

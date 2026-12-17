@@ -58,7 +58,7 @@ func (d *pdfDoc) topFindings() {
 	for _, s := range list[:shown] {
 		rep := s.rep
 		d.font("", 8)
-		sum := d.wrap(formatRiskSummary(rep), pdfContentW-18, 2)
+		sum := d.wrap(formatRiskSummary(rep), pdfContentW-18, 3)
 		fix := "Fix: no remediation plan recorded"
 		if r := rep.Remediation; r != nil {
 			fix = fmt.Sprintf("Fix: %s (%s): %s", r.Platform, r.Priority, r.Summary)
@@ -383,15 +383,81 @@ func (d *pdfDoc) appendixA() {
 			list = append(list, s)
 		}
 	}
-	d.note(fmt.Sprintf("%d services have overall grade fail or risk critical / high. Worst first.", len(list)))
 	if len(list) == 0 {
+		d.note("0 services have overall grade fail or risk critical / high.")
 		return
 	}
-	t := d.newTable([]pdfCol{{"Service", 178, "L", 0}, {"Grade", 46, "L", 0}, {"Risk", 66, "L", 0}, {"PQ group result", 122, "L", 0}, {"Provider", pdfContentW - 412, "L", 0}})
 	shown := min(len(list), pdfAppendixACap)
+	type reasonGroup struct {
+		reason   string
+		worst    *siteService
+		services []*siteService
+	}
+	byReason := make(map[string]*reasonGroup)
+	var groups []*reasonGroup
 	for _, s := range list[:shown] {
-		g := s.rep.Grade.Overall
-		t.row(pdfCell{S: serviceLabel(s)}, pdfCell{S: string(g), Badge: statusColors[g]}, pdfCell{S: riskLabel(s.rep), Badge: riskColor(riskOf(s.rep))}, pdfCell{S: pqResult(s.rep)}, pdfCell{S: providerOf(s)})
+		r := formatRiskSummary(s.rep)
+		g, ok := byReason[r]
+		if !ok {
+			g = &reasonGroup{reason: r, worst: s}
+			byReason[r] = g
+			groups = append(groups, g)
+		} else if s.rep.Grade.Risk.Score > g.worst.rep.Grade.Risk.Score {
+			g.worst = s
+		}
+		g.services = append(g.services, s)
+	}
+	for _, g := range groups {
+		sort.SliceStable(g.services, func(i, j int) bool {
+			return g.services[i].rep.Grade.Risk.Score > g.services[j].rep.Grade.Risk.Score
+		})
+	}
+	sort.Slice(groups, func(i, j int) bool {
+		si, sj := groups[i].worst.rep.Grade.Risk.Score, groups[j].worst.rep.Grade.Risk.Score
+		if si != sj {
+			return si > sj
+		}
+		if groups[i].worst.sev != groups[j].worst.sev {
+			return groups[i].worst.sev < groups[j].worst.sev
+		}
+		if len(groups[i].services) != len(groups[j].services) {
+			return len(groups[i].services) > len(groups[j].services)
+		}
+		return groups[i].reason < groups[j].reason
+	})
+
+	d.note(fmt.Sprintf("%d services have overall grade fail or risk critical / high, grouped by reason (%d reason groups, worst risk first).", len(list), len(groups)))
+	cols := []pdfCol{{"Service", 178, "L", 0}, {"Grade", 46, "L", 0}, {"Risk", 66, "L", 0}, {"PQ group result", 122, "L", 0}, {"Provider", pdfContentW - 412, "L", 0}}
+	for _, grp := range groups {
+		d.font("", 8)
+		reasonLines := d.wrap(grp.reason, pdfContentW-16, 4)
+		headerH := 16 + float64(len(reasonLines))*10 + 4
+		// Keep group banner + table header + initial rows together (newTable ensures 3*rowH=39).
+		d.ensure(headerH + 3 + 39)
+		y := d.y
+		d.fill(colTile)
+		d.p.RoundedRect(pdfMargin, y, pdfContentW, headerH, 3, "1234", "F")
+		d.fill(riskColor(riskOf(grp.worst.rep)))
+		d.p.Rect(pdfMargin, y, 3, headerH, "F")
+		d.badge(pdfMargin+8, y+3, 62, riskLabel(grp.worst.rep), riskColor(riskOf(grp.worst.rep)))
+		d.font("B", 8.5)
+		d.ink(colDark)
+		d.text(pdfMargin+76, y+2, pdfContentW-84, 12, servicesN(len(grp.services)), "L")
+		d.font("", 8)
+		d.ink(colInk)
+		ry := y + 16
+		for _, l := range reasonLines {
+			d.text(pdfMargin+8, ry, pdfContentW-16, 10, l, "L")
+			ry += 10
+		}
+		d.y = y + headerH + 3
+
+		t := d.newTable(cols)
+		for _, s := range grp.services {
+			g := s.rep.Grade.Overall
+			t.row(pdfCell{S: serviceLabel(s)}, pdfCell{S: string(g), Badge: statusColors[g]}, pdfCell{S: riskLabel(s.rep), Badge: riskColor(riskOf(s.rep))}, pdfCell{S: pqResult(s.rep)}, pdfCell{S: providerOf(s)})
+		}
+		d.y += 8
 	}
 	d.more(shown, len(list), "services")
 }

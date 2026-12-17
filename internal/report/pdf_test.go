@@ -447,3 +447,90 @@ func TestPDFCoverAndSummaryCountsNeverExceedServices(t *testing.T) {
 		t.Errorf("risk legend sums to %d, graded %d, services %d (want legend == graded <= %d)", sum, graded, ofTotal, total)
 	}
 }
+
+func TestPDFAppendixAGroupsByReason(t *testing.T) {
+	cfReason := "Supports approved PQC key exchange (X25519MLKEM768), protecting TLS 1.3 sessions against harvest-now-decrypt-later attacks. Immediate defects: cert[2] expires 2037-12-31 after policy fail cutoff 2035-12-31."
+	highReason := "Exposed to harvest-now-decrypt-later attacks: no policy-approved PQC TLS key exchange is supported. Enable and prefer X25519MLKEM768 on TLS 1.3."
+	rep := model.ScanReport{
+		Metadata: model.ScanMetadata{ToolVersion: "t", PolicyName: "nist", PolicyBase: "nist", ScannedAt: time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)},
+		Endpoints: []model.EndpointResult{
+			{
+				Target:        model.Target{Host: "192.0.2.10", Port: 443, Protocol: model.ProtocolTLS, SNI: "cf1.example.com"},
+				ResolvedIP:    "192.0.2.10",
+				CloudProvider: "AWS (CloudFront)",
+				EndpointClass: model.ClassGraded,
+				TLS:           &model.TLSResult{NegotiatedGroup: "X25519MLKEM768"},
+				Grade: model.GradeVerdict{
+					Overall:          model.GradeFail,
+					KEXHNDL:          model.DimensionGrade{Status: model.GradePass},
+					AuthLifetime:     model.DimensionGrade{Status: model.GradeFail},
+					ClassicalHygiene: model.DimensionGrade{Status: model.GradePass},
+					Risk:             model.RiskAssessment{Score: 30, Level: model.RiskMedium, Summary: cfReason},
+				},
+			},
+			{
+				Target:        model.Target{Host: "192.0.2.11", Port: 443, Protocol: model.ProtocolTLS, SNI: "cf2.example.com"},
+				ResolvedIP:    "192.0.2.11",
+				CloudProvider: "AWS (CloudFront)",
+				EndpointClass: model.ClassGraded,
+				TLS:           &model.TLSResult{NegotiatedGroup: "X25519MLKEM768"},
+				Grade: model.GradeVerdict{
+					Overall:          model.GradeFail,
+					KEXHNDL:          model.DimensionGrade{Status: model.GradePass},
+					AuthLifetime:     model.DimensionGrade{Status: model.GradeFail},
+					ClassicalHygiene: model.DimensionGrade{Status: model.GradePass},
+					Risk:             model.RiskAssessment{Score: 30, Level: model.RiskMedium, Summary: cfReason},
+				},
+			},
+			{
+				Target:        model.Target{Host: "192.0.2.20", Port: 443, Protocol: model.ProtocolTLS, SNI: "legacy.example.com"},
+				ResolvedIP:    "192.0.2.20",
+				EndpointClass: model.ClassGraded,
+				TLS:           &model.TLSResult{NegotiatedGroup: "X25519"},
+				Grade: model.GradeVerdict{
+					Overall:          model.GradeFail,
+					KEXHNDL:          model.DimensionGrade{Status: model.GradeFail},
+					AuthLifetime:     model.DimensionGrade{Status: model.GradePass},
+					ClassicalHygiene: model.DimensionGrade{Status: model.GradePass},
+					Risk:             model.RiskAssessment{Score: 60, Level: model.RiskHigh, Summary: highReason},
+				},
+			},
+		},
+	}
+	d, err := buildPDF(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Slice to Appendix A texts only.
+	appIdx := -1
+	for i, s := range d.texts {
+		if s == "Appendix A: failing and high-risk services" {
+			appIdx = i
+		}
+	}
+	if appIdx < 0 {
+		t.Fatal("Appendix A section not found")
+	}
+	appA := strings.Join(d.texts[appIdx:], " ")
+	for _, want := range []string{
+		"2 reason groups",
+		"2 services",
+		"cf1.example.com:443/tls",
+		"cf2.example.com:443/tls",
+		"legacy.example.com:443/tls",
+		"Immediate defects: cert[2] expires 2037-12-31 after policy fail cutoff 2035-12-31.",
+		"no policy-approved PQC TLS key exchange is supported.",
+	} {
+		if !strings.Contains(appA, want) {
+			t.Errorf("Appendix A PDF text lacks %q", want)
+		}
+	}
+	// Shared reason appears once (in the group header), not repeated per host.
+	if n := strings.Count(appA, "cert[2] expires 2037-12-31"); n != 1 {
+		t.Errorf("shared reason printed %d times in Appendix A, want 1 (grouped)", n)
+	}
+	// Higher-risk group appears before lower-risk group.
+	if strings.Index(appA, "legacy.example.com:443/tls") > strings.Index(appA, "cf1.example.com:443/tls") {
+		t.Errorf("expected HIGH risk group before MEDIUM risk group in Appendix A")
+	}
+}

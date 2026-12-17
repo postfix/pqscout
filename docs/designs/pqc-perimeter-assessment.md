@@ -633,7 +633,13 @@ The following pure-Go modules were added with zero new external Go dependencies 
 3.  **Native Domain Perimeter Discovery & Rate-Limited TCP Port Scanner (`internal/discover/`, `internal/portscan/`):** `--domain` orchestrates `subfinder` (with built-in parallel passive CT fallback), `dnsx` (with built-in 200-worker direct UDP DNS fallback), and a quiet rate-limited pure-Go TCP connect port scanner (or `--portscanner naabu`) strictly on the 15 PQC ports (zero `nmap -sV` flooding), expanding open `(ip, port)` pairs back to per-SNI targets.
 4.  **Direct UDP DNS Bypass & In-Place TTY Progress (`internal/scanner/`, `internal/cloudip/`):** Deduplicates `preResolve` lookups by unique hostname, bypasses `systemd-resolved` automatically for large host sets or `--dns-servers`, and renders a single in-place `\r\033[2K` progress + ETA line on interactive terminals (clean newline-delimited output on pipes/logs).
 5.  **Self-Contained Executive HTML Report (`internal/report/html.go`):** `--html-out` / `--format html` emits a single offline HTML5 file with inline CSS/SVG charts (Risk donut, PQC compliance bars, clickable CA Issuers / Cloud Providers / Servers charts), KPI cards, grouped **Remediation Action Plan** cards, searchable/filterable/sortable grid, expandable detail drawers, Print/PDF support, CSV export, and strict XSS/script-breakout escaping.
-6.  **Per-Platform Remediation Action Plans & Vendor Escalation (`internal/policy/remediation.go`):** Classifies each endpoint by platform, priority (`P0-Critical`–`P3-Low`/`Info`), and ownership (`self-managed`, `cloud-managed`, `vendor-managed`), generating protocol- and policy-aware step-by-step instructions (distinguishing active PQC KEX, leaf vs. intermediate CA cert expiry, and truncated scans), third-party vendor escalation guidance (`VendorContact`), and CA PQC readiness notes (`CANote`), surfaced in JSON, Markdown (`## Remediation Action Plan`), and HTML reports.
+6.  **Per-Platform Remediation Action Plans & Vendor Escalation (`internal/policy/remediation.go`):** Classifies each endpoint by platform, priority (`P0-Critical`–`P3-Low`/`Info`), and ownership (`self-managed`, `cloud-managed`, `vendor-managed`), generating protocol- and policy-aware step-by-step instructions (distinguishing active PQC KEX, leaf vs. intermediate CA cert expiry, and truncated scans), third-party vendor escalation guidance (`VendorContact`), and CA PQC readiness notes (`CANote`), surfaced in JSON, Markdown (`## Remediation Action Plan`), HTML, PDF, and Excel reports.
+7.  **Multi-Page HTML Site, PDF Report, Excel CBOM (`.xlsx`), CycloneDX 1.6 CBOM & Offline `--from-json` Rendering (`internal/report/html_site.go`, `pdf.go`, `xlsx.go`, `cbom.go`):**
+    *   `--html-out DIR` emits a zero-JS multi-page static HTML site with `Risk summary` on both `services` and `endpoints` pages.
+    *   `--pdf-out FILE.pdf` builds a deterministic A4 PDF with reason-grouped Appendix A.
+    *   `--xlsx-out FILE.xlsx` writes a pure-stdlib OOXML workbook (`Summary`, `Services`, `Certificates`, `Algorithms`, `Remediation`) with frozen headers, auto-filters, and formula-injection neutralization.
+    *   `--cbom-out FILE.json` / `--format cbom` emits a deterministic CycloneDX 1.6 Cryptography Bill of Materials (`components`, `services`, `dependencies`).
+    *   `--from-json FILE.json` renders any output format offline from a previously captured JSON scan without re-scanning.
 
 ---
 
@@ -661,7 +667,7 @@ The following pure-Go modules were added with zero new external Go dependencies 
 
 ## Future Improvements
 
-*   **Additional compliance exports & offline re-scoring:** Add CycloneDX 1.6 CBOM, CSV, and standalone HTML renderers—plus an offline `--from-json` policy re-evaluation mode—as projections over the canonical `schema_version: "1.0"` native JSON model.
+*   **Offline policy re-scoring:** Extend `--from-json` to optionally re-evaluate saved observations against a different `--policy` / `--policy-file` without re-probing.
 *   **Full TLS 1.3 pure-PQC certificate capture:** Upgrade native TLS 1.3 certificate parsing when Go's standard `crypto/x509` and `crypto/tls` add ML-DSA and SLH-DSA OID support, or add a dedicated TLS 1.3 record decryptor if pure-PQC WebPKI certificates become prevalent earlier.
 *   **Multi-IP expansion (`--resolve-all-ips`):** Optionally expand multi-A/AAAA hostnames into separate per-IP scan units to detect heterogeneous backends during staged PQC rollouts.
 *   **Offline WireGuard & OpenVPN `--tls-crypt` config auditor:** Optional local configuration-file inspection mode for gateways whose protocols intentionally drop unauthenticated probes.
